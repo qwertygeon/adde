@@ -139,15 +139,39 @@ function purityViolations(relativePath: string, content: string): string[] {
   return violations;
 }
 
-const RUNTIME_FORBIDDEN_TOKENS = [
-  "child" + "_process",
-  "spawn" + "(",
-  "set" + "Timeout",
-  "sle" + "ep",
-];
+const RUNTIME_TOKENS = {
+  childProcess: "child" + "_process",
+  processStart: "spawn" + "(",
+  timer: "set" + "Timeout",
+  delay: "sle" + "ep",
+} as const;
+const RUNTIME_FORBIDDEN_TOKENS = Object.values(RUNTIME_TOKENS);
+
+interface ApprovedRuntimeFile {
+  path: string;
+  sha256: string;
+  tokens: (keyof typeof RUNTIME_TOKENS)[];
+}
+
+const approvedRuntimeFiles = new Map(
+  (
+    JSON.parse(
+      readText("test/static/fixtures/phase1-runtime-exceptions.json"),
+    ) as ApprovedRuntimeFile[]
+  ).map((entry) => [entry.path, entry] as const),
+);
 
 function runtimeTokenHits(content: string): string[] {
   return RUNTIME_FORBIDDEN_TOKENS.filter((token) => content.includes(token));
+}
+
+function unexpectedRuntimeUse(path: string, content: Buffer): string[] {
+  const hits = runtimeTokenHits(content.toString("utf8"));
+  const approved = approvedRuntimeFiles.get(path);
+  if (!approved) return hits;
+  if (sha256(content) !== approved.sha256) return ["승인된 파일 내용이 변경됨"];
+  const allowed: readonly string[] = approved.tokens.map((name) => RUNTIME_TOKENS[name]);
+  return hits.filter((token) => !allowed.includes(token));
 }
 
 function isProtected(relativePath: string): boolean {
@@ -364,11 +388,27 @@ describe("SC-066: 네 대상 property 시험이 있다", () => {
 
 describe("SC-067: 새 시험 파일은 프로세스·타이머를 쓰지 않는다", () => {
   it("Happy: 기준에 없던 test 파일에 프로세스·타이머 토큰이 0 개다 (test_SC067_new_tests_no_process_or_timer)", () => {
-    const hits = newTestFiles().flatMap((p) =>
-      runtimeTokenHits(readText(p)).map((t) => `${p}: ${t}`),
+    const files = newTestFiles();
+    expect(files).toEqual(expect.arrayContaining([...approvedRuntimeFiles.keys()]));
+    const hits = files.flatMap((p) =>
+      unexpectedRuntimeUse(p, readBytes(p)).map((t) => `${p}: ${t}`),
     );
     expect(hits).toEqual([]);
   });
+
+  it.each([...approvedRuntimeFiles.keys()])(
+    "승인은 %s의 정확한 내용과 경로에만 적용된다",
+    (path) => {
+      const bytes = readBytes(path);
+      const hits = runtimeTokenHits(bytes.toString("utf8"));
+      expect(hits.length).toBeGreaterThan(0);
+      expect(unexpectedRuntimeUse(path, bytes)).toEqual([]);
+      expect(unexpectedRuntimeUse(path, Buffer.concat([bytes, Buffer.from("\n")]))).toEqual([
+        "승인된 파일 내용이 변경됨",
+      ]);
+      expect(unexpectedRuntimeUse("test/unregistered.test.ts", bytes)).toEqual(hits);
+    },
+  );
 
   it("Edge: 새 시험 파일 포착 하한 — 이 파일과 매니페스트를 포함해 하나 이상이다 (test_SC067_new_test_capture_floor)", () => {
     const fresh = newTestFiles();

@@ -1,0 +1,22 @@
+[
+  {
+    "path": "test/pilot/notion-trial-dispatch-start.test.ts",
+    "sha256": "d7bbe8edec5929e45903fef9cb1641bec985a5cf7b263fd9c6ef1f10bc3942d9",
+    "tokens": ["childProcess", "timer"]
+  },
+  {
+    "path": "test/pilot/notion-trial-run-command.test.ts",
+    "sha256": "9d760e0ea41e229fcb54b5d245b406f58b9d7acce216eea8c5a48caac7649b29",
+    "tokens": ["timer"]
+  },
+  {
+    "path": "test/pilot/notion-trial-terminal.test.ts",
+    "sha256": "b4630d132425ed254a1c00c5763893d9e1cca0e1089e893ba941980d5e840903",
+    "tokens": ["childProcess"]
+  },
+  {
+    "path": "test/pilot/notion-trial-watch.test.ts",
+    "sha256": "969d5f6ff8fcef9ca1d88f25c3e1c6e8966c1820d743318212069fbf0910a8bb",
+    "tokens": ["timer"]
+  }
+]

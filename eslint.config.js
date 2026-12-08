@@ -12,6 +12,7 @@ export default tseslint.config(
       "poc/**",
       "poc-results/**",
       ".stryker-tmp/**",
+      ".agents/**",
     ],
   },
   js.configs.recommended,

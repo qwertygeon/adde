@@ -1585,6 +1585,8 @@ export function createSessionManager(deps: SessionManagerDeps): SessionManagerWi
     async shutdown(): Promise<void> {
       if (idleTimer !== undefined) deps.scheduler.clearInterval(idleTimer);
       if (controlTimer !== undefined) deps.scheduler.clearInterval(controlTimer);
+      // 종료 마커를 내리기 전에 이미 접수한 제어 작업의 레코드 쓰기를 마친다.
+      await controlChain;
       await clearDaemonMarker(projectPaths(deps.base, deps.proj)).catch(() => {});
       for (const rt of runtimes.values()) {
         await rt.turnRunner.stop().catch(() => {});

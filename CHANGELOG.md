@@ -8,6 +8,8 @@
 
 - 데몬을 종료할 때 이미 진행 중인 Markdown 노트 처리가 끝날 때까지 기다린다. 종료 직후 정리한 프로젝트 파일이 늦은 쓰기로 다시 생기던 문제를 고쳤다.
   - Daemon shutdown now waits for the current Markdown poll to finish so a late write cannot recreate project files after shutdown.
+- 데몬 종료 전에 대기 중인 세션 제어 작업을 마친다. 승계 노트 재시도가 저장 중이면 해당 세션 레코드를 저장한 뒤 데몬 실행 표시를 해제한다.
+  - Shutdown now finishes queued session control operations, including successor-note retries, before clearing the daemon marker.
 
 ### Changed
 

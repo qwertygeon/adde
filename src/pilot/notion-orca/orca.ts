@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { compareExample, evidenceSchema, type ExampleWorkspace } from "./comparison.js";
 import type { Instruction } from "./notion.js";
@@ -20,6 +21,95 @@ export const reportSchema = z.object({
   receipt: receiptSchema,
   evidence: evidenceSchema,
 });
+import {
+  scopeQuestion as trialScopeQuestion,
+  scopeAnswer as trialScopeAnswer,
+} from "./trial-scope-mcp.mjs";
+export { trialScopeQuestion, trialScopeAnswer };
+export const trialQuestionSchema = reportSchema
+  .pick({ binding: true, receipt: true })
+  .extend({
+    kind: z.literal("question"),
+    question: z.literal(trialScopeQuestion),
+    hostId: z.string().min(1),
+    terminal: z.string().regex(/^term_[A-Za-z0-9-]+$/),
+    incarnationId: id,
+    threadId: id,
+    turnId: id,
+  })
+  .strict();
+export type TrialWorkerQuestion = z.infer<typeof trialQuestionSchema>;
+
+export const answerInputSchema = z
+  .object({
+    deliveryId: z.uuid(),
+    questionKey: id,
+    version: z.literal(1),
+    text: z.literal(trialScopeAnswer),
+  })
+  .strict();
+export const scopeReportSchema = reportSchema
+  .extend({
+    scopeCall: z
+      .object({ worker: trialQuestionSchema, callId: id, sessionId: id, input: answerInputSchema })
+      .strict(),
+  })
+  .strict()
+  .refine(
+    (r) =>
+      isDeepStrictEqual(r.binding, r.scopeCall.worker.binding) &&
+      isDeepStrictEqual(r.receipt, r.scopeCall.worker.receipt) &&
+      r.scopeCall.input.questionKey === trialQuestionKey(r.binding),
+  );
+export type ScopeWorkerReport = z.infer<typeof scopeReportSchema>;
+export const answerTurnSchema = z
+  .object({
+    parentTurnId: id,
+    turnId: id,
+    role: z.literal("user"),
+    input: answerInputSchema,
+  })
+  .strict();
+export type TrialAnswerInput = z.infer<typeof answerInputSchema>;
+export const deliveredAnswerSchema = z
+  .object({ worker: trialQuestionSchema, nextTurn: answerTurnSchema })
+  .strict()
+  .refine(
+    ({ worker, nextTurn }) =>
+      worker.turnId === nextTurn.parentTurnId &&
+      worker.turnId !== nextTurn.turnId &&
+      worker.binding.dispatchKey === worker.receipt.dispatchKey &&
+      nextTurn.input.questionKey === trialQuestionKey(worker.binding),
+  );
+export type TrialDeliveredAnswer = z.infer<typeof deliveredAnswerSchema>;
+
+export function trialQuestionKey(attempt: AttemptBinding): string {
+  return attempt.dispatchKey + "/scope";
+}
+
+export const followUpReportSchema = reportSchema
+  .extend({
+    evidence: z
+      .object({
+        guide: evidenceSchema.shape.guide.strict(),
+        help: evidenceSchema.shape.help.strict(),
+      })
+      .strict(),
+    followUp: z
+      .object({ delivery: deliveredAnswerSchema, scope: z.literal(trialScopeAnswer) })
+      .strict(),
+  })
+  .strict()
+  .refine(
+    ({ binding, receipt, followUp }) =>
+      isDeepStrictEqual(binding, followUp.delivery.worker.binding) &&
+      isDeepStrictEqual(receipt, followUp.delivery.worker.receipt),
+  );
+export type TrialFollowUpReport = z.infer<typeof followUpReportSchema>;
+
+/** Positive evidence that an observed dispatch or completed turn conflicts with the original. */
+export class TrialWorkerConflict extends Error {}
+
 export type AttemptBinding = z.infer<typeof bindingSchema>;
 export type OrcaReceipt = z.infer<typeof receiptSchema>;
 export type WorkerReport = z.infer<typeof reportSchema>;

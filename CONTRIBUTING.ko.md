@@ -26,6 +26,18 @@ pnpm build            # 타입스크립트 빌드
 pnpm dev <command>    # 로컬 실행(tsx, 예: pnpm dev --version)
 ```
 
+### Notion·Orca 오프라인 예제
+
+의존성이 설치된 저장소 루트에서 다음 명령을 실행합니다.
+
+```bash
+pnpm exec tsx scripts/notion-orca-pilot.ts
+```
+
+Notion 제출함과 Orca 워커를 한 프로세스의 메모리 대역으로 실행하므로 토큰 없이 결과를 볼 수 있습니다.
+같은 페이지의 제출 두 건이 업무 하나로 연결되고, 결과 블록에는 안내서 4행의 `demo show`를 도움말 2행의 `demo list`로 바꾸라는 제안이 표시됩니다.
+표시된 실행 ID는 시연용입니다. 예제 입력은 [안내서](examples/notion-orca/안내서.md)와 [저장된 도움말](examples/notion-orca/help.txt)입니다.
+
 ## 검증 (커밋 전 필수)
 
 게이트 전량을 한 명령으로 실행합니다 — CI 도 같은 스크립트를 그대로 돌리므로, 로컬에서 통과하면 CI 에서도 통과합니다:

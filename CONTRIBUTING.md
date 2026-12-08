@@ -26,6 +26,19 @@ pnpm build            # TypeScript build
 pnpm dev <command>    # run locally (tsx, e.g. pnpm dev --version)
 ```
 
+### Offline Notion and Orca example
+
+With the dependencies installed, run this command from the repository root.
+
+```bash
+pnpm exec tsx scripts/notion-orca-pilot.ts
+```
+
+The example uses an in-memory Notion inbox and Orca worker in a single process and requires no tokens.
+It links two submissions from the same page to one work item. The result block proposes changing
+`demo show` on line 4 of the guide to `demo list` from line 2 of the saved help. The run identifiers
+belong to the simulation. See the [guide](examples/notion-orca/안내서.md) and [saved help](examples/notion-orca/help.txt).
+
 ## Verification (required before committing)
 
 Run every gate with one command — CI runs this exact script, so a green run locally means a green run in CI:

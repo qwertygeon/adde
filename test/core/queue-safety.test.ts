@@ -1,8 +1,8 @@
 import { makeEnvelope } from "../helpers/envelope.js";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
+import { openTestDirectory } from "../helpers/owned-test-directory.js";
 
 // T-D11 재작업(2026-08-26) — `core/out-ledger.ts` 는 폐기 대상(events.jsonl 파생으로 대체, ADR-010)
 // 이라 body-first 전이·전송 마커(setSent/findUnsent) 관련 describe 는 제거했다(v2 대응은
@@ -28,19 +28,14 @@ vi.mock("node:fs/promises", async (orig) => {
 const { claimNext, enqueue } = await import("../../src/core/queue.js");
 import { sessionPaths } from "../../src/shared/paths.js";
 
-let tmpBase: string;
 let paths: ReturnType<typeof sessionPaths>;
 
-beforeEach(() => {
-  tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "adde-qsafe-"));
+beforeEach(({ onTestFinished }) => {
+  const tmpBase = openTestDirectory(onTestFinished);
   paths = sessionPaths(tmpBase, "p", "sess-1");
   fs.mkdirSync(paths.queueDir, { recursive: true });
   fs.mkdirSync(paths.processingDir, { recursive: true });
   h.renameError = null;
-});
-
-afterEach(() => {
-  fs.rmSync(tmpBase, { recursive: true, force: true });
 });
 
 describe("claimNext 오류 구분 (queue 도메인 불변)", () => {

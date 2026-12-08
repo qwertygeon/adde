@@ -1,26 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { makeTestHome } from "../helpers/owned-test-home.js";
 
 // `logs --engine` 은 진단 명령이므로 "엔진이 아직 기동한 적 없음"(경로 미생성)과 "엔진이 기동했고
 // 진단 출력을 남기지 않음"(빈 파일)을 구분해야 한다. 둘을 같은 문구로 덮으면 정상 상태가 배선
 // 실패처럼 보인다(실제로 그렇게 오진단됐다).
 
-let tmpHome: string;
-const origHome = process.env["ADDE_HOME"];
+const home = makeTestHome({ setAddeHome: true });
 
-beforeEach(() => {
-  tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "adde-logs-msg-"));
-  process.env["ADDE_HOME"] = path.join(tmpHome, "adde");
+beforeEach((ctx) => {
+  home.open(ctx);
 });
 
-afterEach(() => {
-  fs.rmSync(tmpHome, { recursive: true, force: true });
-  if (origHome === undefined) delete process.env["ADDE_HOME"];
-  else process.env["ADDE_HOME"] = origHome;
-  vi.restoreAllMocks();
-});
+afterEach(home.cleanup);
 
 /** runLogs 의 stdout 출력을 모아 반환한다. */
 async function captureLogs(args: string[]): Promise<string> {

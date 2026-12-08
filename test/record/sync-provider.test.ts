@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { join } from "node:path";
+import { openTestDirectory } from "../helpers/owned-test-directory.js";
 
 // T-D11 처분(2026-08-26): src-adapters/sync-provider.ts → record/sync-provider.ts **이식**
 // (동작 무변경 — research.md §호출측 식별). 본 파일은 구 `test/src-adapters/sync-provider.test.ts`
@@ -63,13 +65,13 @@ describe("SC-048: 내려받아지지 않은 파일을 먼저 내려받고, 실�
   });
 
   describe("icloud 제공자 — dataless skip + 재시도", () => {
-    it("dataless(미다운로드) 로 판정되면 skip 을 반환하고 예외를 던지지 않는다", async () => {
+    it("dataless(미다운로드) 로 판정되면 skip 을 반환하고 예외를 던지지 않는다", async ({
+      onTestFinished,
+    }) => {
       const { SYNC_PROVIDER_REGISTRY } = await import("../../src/record/sync-provider.js");
-      // 감지 휴리스틱(blocks=0·size>0)은 실기기 실측으로 검증 완료(018 analysis.md) — 본 케이스는
-      // 존재하지 않는 경로를 넘겨 다운로드 트리거·재검증이 실패로 수렴하는 fail-safe 경로를 유도.
-      const result = await SYNC_PROVIDER_REGISTRY["icloud"]!.ensureLocal(
-        "/nonexistent/dataless-placeholder.md",
-      );
+      // 이 사례의 폴더에 만들지 않은 이름을 넘겨 첫 stat 실패가 호출자에게 전파되는지 확인한다.
+      const missingPath = join(openTestDirectory(onTestFinished), "dataless-placeholder.md");
+      const result = await SYNC_PROVIDER_REGISTRY["icloud"]!.ensureLocal(missingPath);
       expect(["ready", "skip"]).toContain(result); // 무손실 degrade — 예외 없이 둘 중 하나로 수렴
     });
   });
@@ -79,26 +81,34 @@ describe("SC-048: 내려받아지지 않은 파일을 먼저 내려받고, 실�
       // sparse 파일은 blocks=0·size>0 으로 dataless 와 동일 stat 시그니처를 가지며, read 로 블록이
       // 할당되지 않는 quirk 까지 재현한다(실 fs — 더블 아님). read 트리거가 즉시 settle 하므로
       // 신규 구현은 재검증 1회 후 skip 으로 빠르게 수렴한다.
-      const { mkdtemp, open, rm, stat } = await import("node:fs/promises");
-      const { tmpdir } = await import("node:os");
-      const { join } = await import("node:path");
-      const dir = await mkdtemp(join(tmpdir(), "adde-sync-sparse-"));
+      const { open, stat } = await import("node:fs/promises");
+      let closeWriter: (() => Promise<void>) | null = null;
+      const dir = openTestDirectory((remove) =>
+        ctx.onTestFinished(async (finished) => {
+          await closeWriter?.();
+          return remove(finished);
+        }),
+      );
       const sparsePath = join(dir, "sparse.bin");
-      try {
-        const fh = await open(sparsePath, "w");
-        await fh.truncate(1024 * 1024);
-        await fh.close();
-        const s = await stat(sparsePath);
-        // FS 가 sparse 를 blocks=0 으로 만들지 않으면 전제 불성립 — 조용한 green 이 아니라 skip 표기
-        if (s.blocks !== 0) return ctx.skip();
-        const { SYNC_PROVIDER_REGISTRY } = await import("../../src/record/sync-provider.js");
-        const start = Date.now();
-        const result = await SYNC_PROVIDER_REGISTRY["icloud"]!.ensureLocal(sparsePath);
-        expect(result).toBe("skip"); // sparse 는 read 후에도 blocks=0 → 재검증이 skip 판정
-        expect(Date.now() - start).toBeLessThan(5_000); // 폴링 상한(10s) 소진 없이 즉시 수렴
-      } finally {
-        await rm(dir, { recursive: true, force: true });
-      }
+      const opening = open(sparsePath, "w");
+      let closing: Promise<void> | undefined;
+      // 본문은 open 오류를 받는다. 종료 훅과 본문은 열린 핸들의 같은 close 결과를 기다린다.
+      closeWriter = () =>
+        (closing ??= opening.then(
+          (fh) => fh.close(),
+          () => undefined,
+        ));
+      const fh = await opening;
+      await fh.truncate(1024 * 1024);
+      await closeWriter();
+      const s = await stat(sparsePath);
+      // FS 가 sparse 를 blocks=0 으로 만들지 않으면 전제 불성립 — 조용한 green 이 아니라 skip 표기
+      if (s.blocks !== 0) return ctx.skip();
+      const { SYNC_PROVIDER_REGISTRY } = await import("../../src/record/sync-provider.js");
+      const start = Date.now();
+      const result = await SYNC_PROVIDER_REGISTRY["icloud"]!.ensureLocal(sparsePath);
+      expect(result).toBe("skip"); // sparse 는 read 후에도 blocks=0 → 재검증이 skip 판정
+      expect(Date.now() - start).toBeLessThan(5_000); // 폴링 상한(10s) 소진 없이 즉시 수렴
     });
 
     // SC-2(타임아웃 fail-open)·SC-3(open 거부 수렴)은 node:fs/promises 목이 필요해 본 파일의

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { makeTestHome } from "../helpers/owned-test-home.js";
 
 // SC-016(FR-016) — 로그 명령의 줄 수 인자에 양의 정수가 아닌 값을 주면 조용히 기본값(50)으로
 // 치환하지 않고 경고 1건을 stderr 로 출력한 뒤 기본값을 적용한다. `parseLineCount` 는 이미
@@ -10,19 +10,28 @@ import * as path from "node:path";
 // (T009 — 현재는 무음 치환이라 CLI 레벨 단언은 미착지 시 RED 가 예상 상태, PROC-R15).
 
 let tmpHome: string;
-const origHome = process.env["ADDE_HOME"];
+const home = makeTestHome({ setAddeHome: true });
 
-beforeEach(() => {
-  tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "adde-logs-bad-count-"));
-  process.env["ADDE_HOME"] = path.join(tmpHome, "adde");
+vi.mock(import("../../src/core/launchd.js"), async (load) => {
+  const actual = await load();
+  return {
+    ...actual,
+    daemonLogPaths(proj: string) {
+      if (!tmpHome) throw new Error("데몬 로그를 읽을 시험 홈이 없습니다.");
+      const logs = actual.daemonLogPaths(proj, { home: tmpHome });
+      const dir = path.join(tmpHome, "Library", "Logs", "adde");
+      if (path.dirname(logs.err) !== dir || path.dirname(logs.out) !== dir)
+        throw new Error("데몬 로그 경로가 이 사례의 홈 밖입니다.");
+      return logs;
+    },
+  };
 });
 
-afterEach(() => {
-  fs.rmSync(tmpHome, { recursive: true, force: true });
-  if (origHome === undefined) delete process.env["ADDE_HOME"];
-  else process.env["ADDE_HOME"] = origHome;
-  vi.restoreAllMocks();
+beforeEach((ctx) => {
+  tmpHome = home.open(ctx);
 });
+
+afterEach(home.cleanup);
 
 function base(): string {
   return process.env["ADDE_HOME"]!;
@@ -92,9 +101,16 @@ describe("SC-016 (CLI): 로그 명령 실행 시 무음 치환 없이 경고가 
     }
   });
 
-  it("Error: --daemon 분기에서도 무음 치환이 없다(경고 1건 발신)", async () => {
+  it("Error: --daemon 분기에서도 무음 치환이 없다(경고 1건 발신)", async ({ task }) => {
     writeProject("p1");
-    const { err } = await captureLogs(["p1", "--daemon", "abc"]);
+    const { out, err, code } = await captureLogs(["p1", "--daemon", "abc"]);
     expect(err).toMatch(/abc/);
+    expect(err).toBe(
+      '줄수 "abc" 는 유효하지 않습니다(양의 정수만 가능) — 기본값 50 으로 대체합니다.\n',
+    );
+    expect(code).toBe(0);
+    const log = path.join(tmpHome, "Library", "Logs", "adde", "p1.err.log");
+    expect(out).toBe(`(로그 없음: ${log})\n`);
+    Object.assign(task.meta, { daemonLogPath: log, warning: err, code });
   });
 });

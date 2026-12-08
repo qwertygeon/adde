@@ -1,12 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
-import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { fileURLToPath } from "node:url";
+import { setupOwnedDaemonTest } from "../helpers/owned-test-resources.js";
 import { waitFor } from "../helpers/wait.js";
 
-type SpawnedChild = ReturnType<typeof spawn>;
+type OwnedDaemonTest = ReturnType<typeof setupOwnedDaemonTest>;
 
 // PROC-R18 — SC-008(FR-008 엔진 상주 표시의 신호화): 데몬 라이브니스가 상주 중일 때만 active
 // 세션의 enginePresent 가 true 다(상수가 아니다 — 정상 종료 후 false 로 바뀐다). fake ACP
@@ -16,7 +17,6 @@ type SpawnedChild = ReturnType<typeof spawn>;
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const distEntry = path.join(repoRoot, "dist", "cli", "adde.js");
 const distAvailable = fs.existsSync(distEntry);
-const FIXTURE = fileURLToPath(new URL("../fixtures/fake-acp-agent.mjs", import.meta.url));
 
 if (!distAvailable) {
   process.stderr.write(
@@ -26,16 +26,12 @@ if (!distAvailable) {
 
 let tmpBase: string;
 let vaultRoot: string;
+let spawnDaemon: OwnedDaemonTest["spawnDaemon"];
+let spawnStatus: OwnedDaemonTest["spawnStatus"];
 
-beforeEach(() => {
-  tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "adde-engine-present-spawn-"));
-  vaultRoot = fs.mkdtempSync(path.join(os.tmpdir(), "adde-engine-present-spawn-vault-"));
-  fs.chmodSync(FIXTURE, 0o755);
-});
-
-afterEach(() => {
-  fs.rmSync(tmpBase, { recursive: true, force: true });
-  fs.rmSync(vaultRoot, { recursive: true, force: true });
+beforeEach(({ onTestFinished }) => {
+  const resources = setupOwnedDaemonTest(onTestFinished, distEntry);
+  ({ base: tmpBase, vaultRoot, spawnDaemon, spawnStatus } = resources);
 });
 
 function writeProject(
@@ -73,29 +69,21 @@ function runtimeJsonPath(proj: string): string {
   return path.join(tmpBase, "projects", proj, "runtime", "runtime.json");
 }
 
-function spawnDaemon(proj: string, extraEnv: Record<string, string> = {}): SpawnedChild {
-  return spawn(process.execPath, [distEntry, "__daemon", proj], {
-    env: { ...process.env, ADDE_HOME: tmpBase, ADDE_ACP_BIN: FIXTURE, ...extraEnv },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-}
-
 interface StatusJson {
   sessions: Array<{ sid: string; enginePresent: boolean; status: string }>;
 }
 
 async function queryStatusJson(proj: string): Promise<StatusJson> {
-  const child = spawn(process.execPath, [distEntry, "status", proj, "--json"], {
-    env: { ...process.env, ADDE_HOME: tmpBase },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const child = spawnStatus(proj);
   let stdout = "";
-  child.stdout?.on("data", (d: Buffer) => (stdout += d.toString()));
-  await new Promise((resolve) => child.once("exit", resolve));
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => (stdout += chunk));
+  await once(child, "close");
   return JSON.parse(stdout) as StatusJson;
 }
 
-async function waitExit(child: SpawnedChild): Promise<void> {
+async function waitExit(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
   await new Promise((resolve) => child.once("exit", resolve));
 }
 

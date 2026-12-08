@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import * as fs from "node:fs";
-import * as path from "node:path";
-import * as os from "node:os";
+import { installAddeHomeGuard } from "../helpers/adde-home-guard.js";
+import { openTestDirectory } from "../helpers/owned-test-directory.js";
 
 // --json 확대 산출물의 시크릿 비노출 (NFR-002·A-P003). up --json 은 이미 write-time
 // maskSecrets 가 적용된 BootReport(boot-report.ts)를 재사용하므로 신규 마스킹 로직이 필요 없다 —
@@ -34,20 +33,17 @@ import { run } from "../../src/cli/run.js";
 import { writeBootReport } from "../../src/core/boot-report.js";
 
 let tmpBase: string;
-let prevHome: string | undefined;
 
-beforeEach(() => {
-  tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "adde-up-json-secret-"));
-  prevHome = process.env["ADDE_HOME"];
-  process.env["ADDE_HOME"] = tmpBase;
+beforeEach(({ onTestFinished }) => {
+  tmpBase = openTestDirectory(onTestFinished);
+  const home = installAddeHomeGuard(() => tmpBase);
+  onTestFinished(home.after);
+  home.before();
   daemonRegState.mockResolvedValue({ launchctlRegistered: false });
   clearHalt.mockResolvedValue(undefined);
 });
 
 afterEach(() => {
-  if (prevHome === undefined) delete process.env["ADDE_HOME"];
-  else process.env["ADDE_HOME"] = prevHome;
-  fs.rmSync(tmpBase, { recursive: true, force: true });
   vi.clearAllMocks();
 });
 
@@ -57,11 +53,18 @@ function captureStdout(): { out: () => string; restore: () => void } {
     chunks.push(String(s));
     return true;
   });
-  return { out: () => chunks.join(""), restore: () => spy.mockRestore() };
+  return {
+    out: () => chunks.join(""),
+    restore: () => {
+      if (process.stdout.write === spy) spy.mockRestore();
+    },
+  };
 }
 
 describe("up --json — detached 세션의 error 필드는 항상 안전한 고정 리터럴이다", () => {
-  it("실 writeBootReport 관통 — 임의 입력(raw 토큰 포함 SessionStatusRow)을 넘겨도 error 필드는 고정 리터럴만 노출된다", async () => {
+  it("실 writeBootReport 관통 — 임의 입력(raw 토큰 포함 SessionStatusRow)을 넘겨도 error 필드는 고정 리터럴만 노출된다", async ({
+    onTestFinished,
+  }) => {
     // loadDaemon(가짜 데몬 적재) 완료 시점에 데몬이 실제로 리포트를 쓰는 것을 흉내낸다 —
     // waitForBootReport 가 폴링을 시작하기 전에 이미 (bootId=1 > baseline=0) 리포트가 존재.
     // title 등 SessionStatusRow 의 다른 필드에 raw 토큰을 실어도(가능한 유일한 주입 지점)
@@ -82,6 +85,7 @@ describe("up --json — detached 세션의 error 필드는 항상 안전한 고�
       await writeBootReport(tmpBase, "p", [richRow]);
     });
     const cap = captureStdout();
+    onTestFinished(cap.restore);
     const code = await run(["up", "p", "--json"]);
     cap.restore();
     const raw = cap.out();

@@ -1,32 +1,26 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
-import * as path from "node:path";
-import * as os from "node:os";
+import { installAddeHomeGuard } from "../helpers/adde-home-guard.js";
+import { cleanupV2TmpRoots, makeV2TmpRoots, type V2TmpRoots } from "../helpers/v2-fixtures.js";
 
 // `--safe-defaults` 는 파서를 통과하고 usage 가 "sudo·rm -rf·git 강제·자격증명 읽기를 하드 차단에
 // 시드한다" 고 안내했으나 핸들러가 그 플래그를 읽지 않아 하드 차단 목록이 빈 배열로 생성됐다 —
 // 보안 경계에 대한 오인이다. 플래그 선언 단언이 아니라 **실제 생성된 conf 파일**을 읽어 확인한다.
 
-let home: string;
-let vault: string;
-const origHome = process.env["ADDE_HOME"];
+let roots: V2TmpRoots;
 
-beforeEach(() => {
-  home = fs.mkdtempSync(path.join(os.tmpdir(), "adde-safedef-"));
-  vault = fs.mkdtempSync(path.join(os.tmpdir(), "adde-safedef-vault-"));
-  process.env["ADDE_HOME"] = home;
-});
-
-afterEach(() => {
-  if (origHome === undefined) delete process.env["ADDE_HOME"];
-  else process.env["ADDE_HOME"] = origHome;
-  fs.rmSync(home, { recursive: true, force: true });
-  fs.rmSync(vault, { recursive: true, force: true });
+beforeEach(({ onTestFinished }) => {
+  const pair = makeV2TmpRoots("adde-safedef-");
+  onTestFinished(() => cleanupV2TmpRoots(pair));
+  const home = installAddeHomeGuard(() => pair.base);
+  onTestFinished(home.after);
+  home.before();
+  roots = pair;
 });
 
 async function addProject(proj: string, extraArgs: string[]): Promise<number> {
   const projectCli = await import("../../src/cli/project.js");
-  return projectCli.runProject(["add", proj, "--vault", vault, ...extraArgs]);
+  return projectCli.runProject(["add", proj, "--vault", roots.vaultRoot, ...extraArgs]);
 }
 
 async function hardDenyOf(proj: string): Promise<string[]> {
@@ -34,7 +28,7 @@ async function hardDenyOf(proj: string): Promise<string[]> {
     import("../../src/shared/conf.js"),
     import("../../src/shared/paths.js"),
   ]);
-  const confPath = pathsMod.projectPaths(home, proj).projectConf;
+  const confPath = pathsMod.projectPaths(roots.base, proj).projectConf;
   return (conf.parseProjectConf(fs.readFileSync(confPath, "utf8")) as { hard_deny: string[] })
     .hard_deny;
 }

@@ -1,7 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
-import * as path from "node:path";
-import * as os from "node:os";
+import { openTestDirectory } from "../helpers/owned-test-directory.js";
 import {
   makeV2TmpRoots,
   cleanupV2TmpRoots,
@@ -15,14 +14,11 @@ const SID = "sess-1";
 let roots: V2TmpRoots;
 let backupDir: string;
 
-beforeEach(() => {
-  roots = makeV2TmpRoots();
-  backupDir = fs.mkdtempSync(path.join(os.tmpdir(), "adde-backup-"));
-});
-
-afterEach(() => {
-  cleanupV2TmpRoots(roots);
-  fs.rmSync(backupDir, { recursive: true, force: true });
+beforeEach(({ onTestFinished }) => {
+  const caseRoots = makeV2TmpRoots();
+  onTestFinished(() => cleanupV2TmpRoots(caseRoots));
+  roots = caseRoots;
+  backupDir = openTestDirectory(onTestFinished);
 });
 
 async function makeCtx() {

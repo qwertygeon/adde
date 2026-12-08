@@ -1,13 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
-import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { daemonBootReportPath, daemonBootsPath } from "../../src/shared/paths.js";
 import { CRASH_LOOP_MAX_SHORT_LIVED } from "../../src/core/crash-loop.js";
 import { writeMinimalProjectConf } from "../helpers/v2-fixtures.js";
 import { newSid, saveSession } from "../../src/core/session-store.js";
+import { setupOwnedDaemonTest } from "../helpers/owned-test-resources.js";
 import { waitFor } from "../helpers/wait.js";
 import { makeSessionRecordFixture } from "../helpers/session-record-fixture.js";
 
@@ -37,26 +37,16 @@ if (!distAvailable) {
 }
 
 let tmpBase: string;
+let vaultRoot: string;
+let spawnDaemon: ReturnType<typeof setupOwnedDaemonTest>["spawnDaemon"];
 
-beforeEach(() => {
-  tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "adde-boot-report-spawn-"));
+beforeEach(({ onTestFinished }) => {
+  ({ base: tmpBase, vaultRoot, spawnDaemon } = setupOwnedDaemonTest(onTestFinished, distEntry));
 });
 
-afterEach(() => {
-  fs.rmSync(tmpBase, { recursive: true, force: true });
-});
-
-function spawnDaemon(proj: string): ReturnType<typeof spawn> {
-  return spawn(process.execPath, [distEntry, "__daemon", proj], {
-    env: { ...process.env, ADDE_HOME: tmpBase },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-}
-
-async function waitExit(child: ReturnType<typeof spawn>): Promise<number | null> {
-  return new Promise((resolve) => {
-    child.once("exit", (code) => resolve(code));
-  });
+async function waitExit(child: ChildProcess): Promise<number | null> {
+  if (child.exitCode !== null || child.signalCode !== null) return child.exitCode;
+  return new Promise((resolve) => child.once("exit", resolve));
 }
 
 describe.skipIf(!distAvailable)(
@@ -64,7 +54,7 @@ describe.skipIf(!distAvailable)(
   () => {
     it("부팅 트리거 무관(CLI 개입 없는 직접 spawn)하게 supervisorUp 완료 시 리포트를 기록한다", async () => {
       const proj = "spawnproj1";
-      const vaultDir = path.join(tmpBase, "vault-spawnproj1");
+      const vaultDir = path.join(vaultRoot, "vault-spawnproj1");
       writeMinimalProjectConf(tmpBase, proj, { vault: vaultDir });
       const badSid = newSid();
       // 미등록 엔진 id — admit() 의 driverFor() 가 즉시 throw 해 resumeAllOnBoot() 가 이 세션을
@@ -83,18 +73,15 @@ describe.skipIf(!distAvailable)(
       // 폴링·신호 단계 없이도 우연히 테스트를 통과/실패시켰을 뿐 — 상주 계약과 무관한 착시였다).
       const child = spawnDaemon(proj);
       const reportPath = daemonBootReportPath(tmpBase, proj);
-      try {
-        await waitFor(() => fs.existsSync(reportPath), { timeoutMs: 30_000 });
-        const report = JSON.parse(fs.readFileSync(reportPath, "utf8")) as {
-          bootId: number;
-          sessions: { sid: string; status: string; error?: string }[];
-        };
-        expect(report.bootId).toBeGreaterThanOrEqual(1);
-        const badSession = report.sessions.find((s) => s.sid === badSid);
-        expect(badSession?.status).toBe("detached");
-      } finally {
-        child.kill("SIGTERM");
-      }
+      await waitFor(() => fs.existsSync(reportPath), { timeoutMs: 30_000 });
+      const report = JSON.parse(fs.readFileSync(reportPath, "utf8")) as {
+        bootId: number;
+        sessions: { sid: string; status: string; error?: string }[];
+      };
+      expect(report.bootId).toBeGreaterThanOrEqual(1);
+      const badSession = report.sessions.find((s) => s.sid === badSid);
+      expect(badSession?.status).toBe("detached");
+      child.kill("SIGTERM");
       const exitCode = await waitExit(child);
       expect(exitCode).toBe(0); // graceful shutdown(SIGTERM 수신 → supervisorDown → exit 0)
     }, 45000);

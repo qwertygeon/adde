@@ -1,8 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
-import { fileURLToPath } from "node:url";
+import { ownAcpDriverTest } from "../helpers/owned-acp-driver.js";
 
 // SC-022 (FR-022) — ACP 엔진이 등록된 엔진 1종으로 v0.2.x 와 동등하게 동작한다: 지시 처리·권한
 // 요청 중계·세션 재개·엔진 인자 전달 4하위조항을 각각 직접 단언한다(PROC-R21).
@@ -11,26 +10,15 @@ import { fileURLToPath } from "node:url";
 // `ADDE_ACP_BIN` env override 를 최우선 소비한다고 가정(caps-registry.test.ts·resume-spawn.test.ts
 // 와 동일 가정 — 실 claude-agent-acp 무접촉 원칙, infra.md §4 [MUST NOT]).
 
-const FIXTURE = fileURLToPath(new URL("../fixtures/fake-acp-agent.mjs", import.meta.url));
+let fixture: ReturnType<typeof ownAcpDriverTest>;
 let tmpBase: string;
 let dumpPath: string;
-const origBin = process.env["ADDE_ACP_BIN"];
-const origDump = process.env["FAKE_ACP_ARGV_DUMP"];
 
-beforeEach(() => {
-  fs.chmodSync(FIXTURE, 0o755);
-  tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "adde-acp-parity-"));
+beforeEach(({ onTestFinished }) => {
+  fixture = ownAcpDriverTest(onTestFinished);
+  tmpBase = fixture.root;
   dumpPath = path.join(tmpBase, "argv.json");
-  process.env["ADDE_ACP_BIN"] = FIXTURE;
-  process.env["FAKE_ACP_ARGV_DUMP"] = dumpPath;
-});
-
-afterEach(() => {
-  fs.rmSync(tmpBase, { recursive: true, force: true });
-  if (origBin === undefined) delete process.env["ADDE_ACP_BIN"];
-  else process.env["ADDE_ACP_BIN"] = origBin;
-  if (origDump === undefined) delete process.env["FAKE_ACP_ARGV_DUMP"];
-  else process.env["FAKE_ACP_ARGV_DUMP"] = origDump;
+  fixture.env.FAKE_ACP_ARGV_DUMP = dumpPath;
 });
 
 async function loadAcpDriver() {
@@ -41,7 +29,10 @@ async function loadAcpDriver() {
 describe("SC-022: ACP 드라이버가 v0.2.x 와 동등하게 4동작을 수행한다", () => {
   it("Happy(1/4 지시 처리): send() 가 텍스트 응답을 반환한다", async () => {
     const driver = await loadAcpDriver();
-    const session = await driver!.open({ cwd: tmpBase, policy: { perm_tier: "acp" } } as never);
+    const session = await fixture.open(driver!, {
+      cwd: tmpBase,
+      policy: { perm_tier: "acp" },
+    } as never);
     const texts: string[] = [];
     for await (const ev of session.send({ text: "hello" } as never)) {
       if ((ev as { t: string }).t === "text") texts.push((ev as { delta: string }).delta);
@@ -52,14 +43,17 @@ describe("SC-022: ACP 드라이버가 v0.2.x 와 동등하게 4동작을 수행�
 
   it("Happy(2/4 권한 요청 중계): respondPermission 이 정상 호출 가능하다", async () => {
     const driver = await loadAcpDriver();
-    const session = await driver!.open({ cwd: tmpBase, policy: { perm_tier: "acp" } } as never);
+    const session = await fixture.open(driver!, {
+      cwd: tmpBase,
+      policy: { perm_tier: "acp" },
+    } as never);
     await expect(session.respondPermission("req-1", "allow")).resolves.toBeUndefined();
     await session.close();
   });
 
   it("Happy(3/4 세션 재개): engineRef 로 재개하면 session/load 가 성공한다(known- 접두 픽스처 계약)", async () => {
     const driver = await loadAcpDriver();
-    const session = await driver!.open({
+    const session = await fixture.open(driver!, {
       cwd: tmpBase,
       engineRef: "known-abc",
       policy: { perm_tier: "acp" },
@@ -71,7 +65,7 @@ describe("SC-022: ACP 드라이버가 v0.2.x 와 동등하게 4동작을 수행�
   it("Error(3/4 세션 재개 실패): 미지의 세션 재개는 throw 되고 새 세션으로 조용히 폴백하지 않는다(ADR-009)", async () => {
     const driver = await loadAcpDriver();
     await expect(
-      driver!.open({
+      fixture.open(driver!, {
         cwd: tmpBase,
         engineRef: "unknown-session-id",
         policy: { perm_tier: "acp" },
@@ -81,7 +75,7 @@ describe("SC-022: ACP 드라이버가 v0.2.x 와 동등하게 4동작을 수행�
 
   it("Happy(4/4 엔진 인자 전달): engineArgs 가 실 spawn argv 에 그대로 전달된다", async () => {
     const driver = await loadAcpDriver();
-    const session = await driver!.open({
+    const session = await fixture.open(driver!, {
       cwd: tmpBase,
       args: ["--custom-flag", "value"],
       policy: { perm_tier: "acp" },
@@ -95,7 +89,7 @@ describe("SC-022: ACP 드라이버가 v0.2.x 와 동등하게 4동작을 수행�
   it("Edge: 권한 설정 차이(perm-diff)가 존재하면 onWarn 으로 표면화된다(ADR-022)", async () => {
     const driver = await loadAcpDriver();
     const warnings: string[] = [];
-    const session = await driver!.open({
+    const session = await fixture.open(driver!, {
       cwd: tmpBase,
       policy: { perm_tier: "autopass" },
       onWarn: (msg: string) => warnings.push(msg),
@@ -109,7 +103,7 @@ describe("SC-022: ACP 드라이버가 v0.2.x 와 동등하게 4동작을 수행�
   it("Error: 엔진 인자 파싱 불가 값이면 세션 생성 전에 거부된다", async () => {
     const driver = await loadAcpDriver();
     await expect(
-      driver!.open({
+      fixture.open(driver!, {
         cwd: tmpBase,
         args: [null as unknown as string],
         policy: { perm_tier: "acp" },

@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { setupOwnedDaemonTest } from "../helpers/owned-test-resources.js";
 import { writeMinimalProjectConf } from "../helpers/v2-fixtures.js";
 import { makeSessionRecordFixture } from "../helpers/session-record-fixture.js";
 import { waitFor } from "../helpers/wait.js";
@@ -23,30 +23,34 @@ if (!distAvailable) {
   );
 }
 
+let owned: ReturnType<typeof setupOwnedDaemonTest>;
 let tmpBase: string;
 
-beforeEach(() => {
-  tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "adde-liveness-scope-spawn-"));
-});
-
-afterEach(() => {
-  fs.rmSync(tmpBase, { recursive: true, force: true });
+beforeEach(({ onTestFinished }) => {
+  owned = setupOwnedDaemonTest(onTestFinished, distEntry, { clearInheritedHeartbeat: true });
+  tmpBase = owned.base;
 });
 
 function runtimeJsonPath(proj: string): string {
   return path.join(tmpBase, "projects", proj, "runtime", "runtime.json");
 }
 
-function spawnDaemon(proj: string, extraEnv: Record<string, string> = {}): SpawnedChild {
-  return spawn(process.execPath, [distEntry, "__daemon", proj], {
-    env: { ...process.env, ADDE_HOME: tmpBase, ...extraEnv },
-    stdio: ["ignore", "pipe", "pipe"],
+function spawnDaemon(
+  proj: string,
+  heartbeat?: { ADDE_HEARTBEAT_INTERVAL_MS: "200" },
+): SpawnedChild {
+  return owned.spawnDaemon(proj, undefined, (args, options) => {
+    if (heartbeat) options.env.ADDE_HEARTBEAT_INTERVAL_MS = heartbeat.ADDE_HEARTBEAT_INTERVAL_MS;
+    return spawn(process.execPath, args, options);
   });
 }
 
 async function waitExit(
   child: SpawnedChild,
 ): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return { code: child.exitCode, signal: child.signalCode };
+  }
   return new Promise((resolve) => {
     child.once("exit", (code, signal) => resolve({ code, signal }));
   });
@@ -69,7 +73,9 @@ describe.skipIf(!distAvailable)(
   () => {
     it("Happy: 기본 주기에서도 종료가 통합 테스트 상한(10초) 내에 완료된다", async () => {
       const proj = "sc018-happy";
-      writeMinimalProjectConf(tmpBase, proj, { vault: path.join(tmpBase, `vault-${proj}`) });
+      writeMinimalProjectConf(tmpBase, proj, {
+        vault: path.join(owned.vaultRoot, `vault-${proj}`),
+      });
       const child = spawnDaemon(proj);
       await waitFor(() => fs.existsSync(runtimeJsonPath(proj)), { timeoutMs: 15_000 });
       const start = Date.now();
@@ -82,7 +88,9 @@ describe.skipIf(!distAvailable)(
 
     it("Edge: 축약 주기(200ms)에서도 동일 상한 내에 exit 0", async () => {
       const proj = "sc018-edge";
-      writeMinimalProjectConf(tmpBase, proj, { vault: path.join(tmpBase, `vault-${proj}`) });
+      writeMinimalProjectConf(tmpBase, proj, {
+        vault: path.join(owned.vaultRoot, `vault-${proj}`),
+      });
       const child = spawnDaemon(proj, { ADDE_HEARTBEAT_INTERVAL_MS: "200" });
       await waitFor(() => fs.existsSync(runtimeJsonPath(proj)), { timeoutMs: 15_000 });
       const start = Date.now();
@@ -95,7 +103,9 @@ describe.skipIf(!distAvailable)(
 
     it("Error: 타이머가 이벤트 루프를 붙잡지 않는다(판별력 — 60초 미만이며 상한 초과 시 실패)", async () => {
       const proj = "sc018-error";
-      writeMinimalProjectConf(tmpBase, proj, { vault: path.join(tmpBase, `vault-${proj}`) });
+      writeMinimalProjectConf(tmpBase, proj, {
+        vault: path.join(owned.vaultRoot, `vault-${proj}`),
+      });
       const child = spawnDaemon(proj);
       await waitFor(() => fs.existsSync(runtimeJsonPath(proj)), { timeoutMs: 15_000 });
       child.kill("SIGTERM");
@@ -115,10 +125,10 @@ describe.skipIf(!distAvailable)(
     it("Happy: 기동·정상 종료 후 세션 레코드·대화 노트·다른 프로젝트 상태가 변하지 않는다", async () => {
       const proj = "sc019-happy";
       const otherProj = "sc019-other";
-      const vaultRoot = path.join(tmpBase, `vault-${proj}`);
+      const vaultRoot = path.join(owned.vaultRoot, `vault-${proj}`);
       writeMinimalProjectConf(tmpBase, proj, { vault: vaultRoot });
       writeMinimalProjectConf(tmpBase, otherProj, {
-        vault: path.join(tmpBase, `vault-${otherProj}`),
+        vault: path.join(owned.vaultRoot, `vault-${otherProj}`),
       });
 
       // 세션은 hibernated 1건만(자동 재개가 레코드를 쓰지 않도록 — GAP-003 픽스처 제약).
@@ -162,9 +172,11 @@ describe.skipIf(!distAvailable)(
     it("Edge: 다른 프로젝트 상태 무접촉(내용·mtime 모두 불변)", async () => {
       const proj = "sc019-edge";
       const otherProj = "sc019-edge-other";
-      writeMinimalProjectConf(tmpBase, proj, { vault: path.join(tmpBase, `vault-${proj}`) });
+      writeMinimalProjectConf(tmpBase, proj, {
+        vault: path.join(owned.vaultRoot, `vault-${proj}`),
+      });
       writeMinimalProjectConf(tmpBase, otherProj, {
-        vault: path.join(tmpBase, `vault-${otherProj}`),
+        vault: path.join(owned.vaultRoot, `vault-${otherProj}`),
       });
 
       const otherRtPath = runtimeJsonPath(otherProj);
@@ -188,9 +200,11 @@ describe.skipIf(!distAvailable)(
     it("Error: 제거가 대상 프로젝트 기록에만 한정된다", async () => {
       const proj = "sc019-error";
       const otherProj = "sc019-error-other";
-      writeMinimalProjectConf(tmpBase, proj, { vault: path.join(tmpBase, `vault-${proj}`) });
+      writeMinimalProjectConf(tmpBase, proj, {
+        vault: path.join(owned.vaultRoot, `vault-${proj}`),
+      });
       writeMinimalProjectConf(tmpBase, otherProj, {
-        vault: path.join(tmpBase, `vault-${otherProj}`),
+        vault: path.join(owned.vaultRoot, `vault-${otherProj}`),
       });
 
       const otherRtPath = runtimeJsonPath(otherProj);

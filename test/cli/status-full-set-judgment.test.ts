@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { makeTestHome } from "../helpers/owned-test-home.js";
 import { makeSessionRecordFixture } from "../helpers/session-record-fixture.js";
 import type { SessionRecord } from "../../src/core/session-store.js";
 
@@ -11,19 +11,13 @@ import type { SessionRecord } from "../../src/core/session-store.js";
 // status-warnings.test.ts).
 
 let tmpHome: string;
-const origHome = process.env["ADDE_HOME"];
+const home = makeTestHome({ setAddeHome: true });
 
-beforeEach(() => {
-  tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "adde-status-full-set-"));
-  process.env["ADDE_HOME"] = path.join(tmpHome, "adde");
+beforeEach((ctx) => {
+  tmpHome = home.open(ctx);
 });
 
-afterEach(() => {
-  fs.rmSync(tmpHome, { recursive: true, force: true });
-  if (origHome === undefined) delete process.env["ADDE_HOME"];
-  else process.env["ADDE_HOME"] = origHome;
-  vi.restoreAllMocks();
-});
+afterEach(home.cleanup);
 
 function base(): string {
   return process.env["ADDE_HOME"]!;

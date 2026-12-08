@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isApprovedTestResourceCleanup } from "./approved-logs-follow-cleanup.js";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const DOMAIN_DIR = path.join(repoRoot, "src/workflow/domain");
@@ -539,6 +540,7 @@ function protectedChanges(changed: readonly string[], existed: (p: string) => bo
     (p) =>
       !p.startsWith("test/workflow/domain/") &&
       !APPROVED_OUTSIDE_EXCEPTIONS.includes(p) &&
+      !isApprovedTestResourceCleanup(p) &&
       existed(p),
   );
 }

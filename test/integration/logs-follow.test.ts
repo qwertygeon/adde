@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
+import { withTimeout } from "../../src/engines/acp/lifecycle.js";
+import { openTestDirectory } from "../helpers/owned-test-directory.js";
 import { waitFor } from "../helpers/wait.js";
 
 // followFile 코어(src/core/log-follow.ts) 실 fs 통합 검증 — SC-006·007(대표: append 라이브)·
@@ -9,17 +10,75 @@ import { waitFor } from "../helpers/wait.js";
 // 공유하므로(readLogs 대상만 다름) 파일 하나로 append/회전/truncate/abort 를 대표 검증한다.
 // 모듈 미착지 시 개별 테스트 단위로 격리되도록 각 it 내부에서 동적 import 한다(PROC-R15).
 
-let tmpDir: string;
-let target: string;
-
-beforeEach(() => {
-  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "adde-logs-follow-"));
-  target = path.join(tmpDir, "transcript.log");
-  fs.writeFileSync(target, "line1\n");
+vi.mock("node:fs", async (load) => {
+  const actual = await load<typeof import("node:fs")>();
+  return {
+    ...actual,
+    watch: vi.fn((...args: Parameters<typeof actual.watch>) => {
+      if (args[0] !== path.dirname(target))
+        throw new Error("이 사례의 로그 폴더만 감시할 수 있습니다.");
+      return actual.watch(...args);
+    }),
+  };
 });
 
-afterEach(() => {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+let target: string;
+let pollTimers: Pick<typeof globalThis, "setInterval" | "clearInterval">;
+let ownFollow: (controller: AbortController, done: Promise<void>) => void;
+
+beforeEach((ctx) => {
+  let canRemove = true;
+  const tmpDir = openTestDirectory((remove) =>
+    ctx.onTestFinished((finished) => {
+      if (!canRemove)
+        throw new Error(`로그 감시기 또는 폴링의 종료를 확인하지 못했습니다: ${tmpDir}`);
+      return remove(finished);
+    }),
+  );
+  const log = path.join(tmpDir, "transcript.log");
+  target = log;
+  fs.writeFileSync(target, "line1\n");
+
+  const watch = vi.mocked(fs.watch);
+  watch.mockClear();
+  const started = vi.fn(setInterval);
+  const cleared = vi.fn(clearInterval);
+  pollTimers = { setInterval: started, clearInterval: cleared };
+  ownFollow = (controller, done) => {
+    canRemove = false;
+    void done.catch(() => {});
+    const result = watch.mock.results[0];
+    const closed =
+      result?.type === "return"
+        ? new Promise<void>((resolve) => result.value.once("close", resolve))
+        : undefined;
+    // Vitest는 나중에 등록한 종료 훅부터 실행하고 각 훅의 오류를 따로 보고한다.
+    ctx.onTestFinished(async () => {
+      controller.abort();
+      try {
+        await done;
+      } catch (error) {
+        canRemove =
+          watch.mock.calls.length === 1 &&
+          watch.mock.calls[0]?.[0] === tmpDir &&
+          result?.type === "throw" &&
+          result.value === error &&
+          started.mock.calls.length === 0;
+        throw error;
+      }
+      expect(watch.mock.calls.map(([dir]) => dir)).toEqual([tmpDir]);
+      if (!closed) throw new Error("이 사례가 연 로그 감시기를 확인하지 못했습니다.");
+      await closed;
+      const timer = started.mock.results[0];
+      if (started.mock.calls.length !== 1 || timer?.type !== "return" || !timer.value)
+        throw new Error("이 사례가 시작한 폴링 타이머를 확인하지 못했습니다.");
+      expect(cleared).toHaveBeenCalledOnce();
+      expect(cleared.mock.calls[0]?.[0]).toBe(timer.value);
+      expect(cleared.mock.results[0]?.type).toBe("return");
+      canRemove = true;
+      Object.assign(ctx.task.meta, { closedLogPath: log });
+    });
+  };
 });
 
 describe("append 라이브 tail (SC-006·SC-007 대표)", () => {
@@ -33,9 +92,11 @@ describe("append 라이브 tail (SC-006·SC-007 대표)", () => {
       onData: (c) => chunks.push(c),
       signal: ac.signal,
       pollMs: 20,
+      deps: pollTimers,
       startOffset,
       startIno,
     });
+    ownFollow(ac, done);
 
     fs.appendFileSync(target, "line2\n");
     await waitFor(() => chunks.join("").includes("line2"), { timeoutMs: 2000 });
@@ -59,9 +120,11 @@ describe("세대 회전(rename) 추적 (SC-008)", () => {
       onData: (c) => chunks.push(c),
       signal: ac.signal,
       pollMs: 20,
+      deps: pollTimers,
       startOffset,
       startIno,
     });
+    ownFollow(ac, done);
 
     // 크기 기반 세대 회전과 동형: rename(current, current.1) 후 신 파일 생성(신규 inode).
     fs.renameSync(target, `${target}.1`);
@@ -93,9 +156,11 @@ describe("truncate(길이 축소) 추적 (SC-009)", () => {
       onData: (c) => chunks.push(c),
       signal: ac.signal,
       pollMs: 20,
+      deps: pollTimers,
       startOffset,
       startIno,
     });
+    ownFollow(ac, done);
 
     fs.truncateSync(target, 0);
     fs.appendFileSync(target, "after-trunc\n");
@@ -121,17 +186,18 @@ describe("SIGINT(abort) 즉시 정지 (SC-010)", () => {
       onData: (c) => chunks.push(c),
       signal: ac.signal,
       pollMs: 20,
+      deps: pollTimers,
       startOffset,
       startIno,
     });
+    ownFollow(ac, done);
 
     ac.abort();
-    await Promise.race([
+    await withTimeout(
       done,
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error("followFile 이 abort 후에도 정지하지 않음(hang)")), 1000),
-      ),
-    ]);
+      1000,
+      () => new Error("followFile 이 abort 후에도 정지하지 않음(hang)"),
+    );
 
     const countAfterAbort = chunks.length;
     fs.appendFileSync(target, "post-abort\n");

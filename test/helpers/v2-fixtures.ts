@@ -7,6 +7,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import { inject } from "vitest";
+import { openFixturePair } from "./run-ownership.js";
 import type { SessionManagerDeps, SessionManagerWithLoad } from "../../src/core/session-manager.js";
 import type { EngineCaps, EngineDriverDescriptor } from "../../src/engines/types.js";
 import type { ProjectConf } from "../../src/shared/conf.js";
@@ -25,16 +27,33 @@ export interface V2TmpRoots {
   vaultRoot: string;
 }
 
-/** 설정 루트·vault 루트를 각각 별도 mkdtemp 로 생성한다(둘이 겹치면 안 되는 계약을 픽스처가 보증). */
+const fixtureCleanup = new WeakMap<V2TmpRoots, () => void>();
+
+/** 하나의 실행 안에서 호출마다 분리된 설정·vault 경로를 동기 할당한다. */
 export function makeV2TmpRoots(prefix = "adde-v2-"): V2TmpRoots {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}base-`));
-  const vaultRoot = fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}vault-`));
-  return { base, vaultRoot };
+  const run = inject("addeOwnedRun");
+  const pair = openFixturePair(run, prefix);
+  const roots = { base: pair.base, vaultRoot: pair.vaultRoot };
+  fixtureCleanup.set(roots, () => {
+    const current = inject("addeOwnedRun");
+    if (
+      current?.name !== run.name ||
+      current.control.identity !== run.control.identity ||
+      roots.base !== pair.base ||
+      roots.vaultRoot !== pair.vaultRoot
+    )
+      throw new Error("임시 폴더를 만든 실행 또는 원래 경로를 확인할 수 없습니다.");
+    pair.release();
+  });
+  return roots;
 }
 
 export function cleanupV2TmpRoots(roots: V2TmpRoots): void {
-  fs.rmSync(roots.base, { recursive: true, force: true });
-  fs.rmSync(roots.vaultRoot, { recursive: true, force: true });
+  // beforeEach에서 생성이 실패하면 afterEach에 전달할 폴더가 없다.
+  if (roots === undefined) return;
+  const cleanup = fixtureCleanup.get(roots);
+  if (!cleanup) throw new Error("이 픽스처가 만든 임시 폴더 객체를 확인할 수 없습니다.");
+  cleanup();
 }
 
 /** 프로젝트 하나의 project.conf 를 최소 필드로 직접 써 준다(파서 왕복이 아닌, 하류 모듈 픽스처용). */
@@ -78,21 +97,29 @@ const DEFAULT_ENGINE_CAPS_FALLBACK: EngineCaps = {
   attachments: [],
 };
 
+type CleanupManager = Pick<SessionManagerWithLoad, "shutdown">;
+
 /** 생성된 SessionManager 전부를 추적해 테스트 종료 시 일괄 정지한다(GAP-018 소관 — 개별 파일이
  * `shutdown()` 호출을 잊어도 이전 픽스처처럼 주기 강제 치환이 타이머를 죽여 무해해 보이던 은폐가
  * 없어진 이상, 실 인터벌이 다음 테스트로 새는 것을 구조적으로 막는다). `test/setup.ts` 의 전역
  * `afterEach` 가 매 테스트 뒤 이 레지스트리를 드레인한다 — 개별 테스트가 아무것도 하지 않아도
  * 누수가 나지 않는 것이 목표다(main 지시 — "구조로 막아라"). */
-const liveSessionManagers = new Set<SessionManagerWithLoad>();
+const liveSessionManagers = new Set<CleanupManager>();
 
-export function __registerSessionManagerForCleanup(sm: SessionManagerWithLoad): void {
+export function __registerSessionManagerForCleanup(sm: CleanupManager): void {
   liveSessionManagers.add(sm);
 }
 
 export async function __drainLiveSessionManagers(): Promise<void> {
   const all = [...liveSessionManagers];
   liveSessionManagers.clear();
-  await Promise.all(all.map((sm) => sm.shutdown().catch(() => {})));
+  // 동기 예외도 해당 관리자의 종료 결과로 모아 나머지 관리자까지 기다린다.
+  const results = await Promise.allSettled(all.map(async (sm) => sm.shutdown()));
+  const reasons = results
+    .filter((result) => result.status === "rejected")
+    .map((result) => result.reason);
+  if (reasons.length === 1) throw reasons[0];
+  if (reasons.length > 1) throw new AggregateError(reasons, "시험 관리자 종료 실패");
 }
 
 /**

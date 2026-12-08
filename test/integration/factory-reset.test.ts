@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi, type TestContext } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { tmpdir } from "node:os";
+import { openTestDirectory } from "../helpers/owned-test-directory.js";
 import {
   makeV2TmpRoots,
   cleanupV2TmpRoots,
@@ -36,18 +36,25 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 // 파일은 특히 파괴적이라 ADDE_HOME 이중 격리가 필수다).
 
 let roots: V2TmpRoots;
-const addeHomeGuard = installAddeHomeGuard(() => roots.base);
 
-beforeEach(() => {
-  roots = makeV2TmpRoots();
+beforeEach(({ onTestFinished }) => {
+  const caseRoots = makeV2TmpRoots();
+  const addeHomeGuard = installAddeHomeGuard(() => caseRoots.base);
+  // 사례 도중 등록한 보조 폴더 훅이 먼저 실행된다.
+  onTestFinished(() => {
+    rmCtl.failWith = null;
+    addeHomeGuard.after();
+    cleanupV2TmpRoots(caseRoots);
+  });
+  roots = caseRoots;
   addeHomeGuard.before();
 });
 
-afterEach(() => {
-  rmCtl.failWith = null;
-  addeHomeGuard.after();
-  cleanupV2TmpRoots(roots);
-});
+function makeAuxiliaryDirectory(ctx: TestContext, name: string): string {
+  const dir = path.join(openTestDirectory(ctx.onTestFinished), name);
+  fs.mkdirSync(dir, { mode: 0o700 });
+  return dir;
+}
 
 function seedProject(proj: string, sessionCount: number): void {
   writeMinimalProjectConf(roots.base, proj, { vault: roots.vaultRoot });
@@ -370,10 +377,10 @@ describe("SC-076: 초기화는 설정·vault ADDE 서브트리를 지우고 vaul
 });
 
 describe("SC-081: 삭제 대상 일부 실패는 남은 경로를 열거하고 실패 종료한다", () => {
-  it("Error(vault 서브트리 탈출): adde 가 vault 밖을 가리키는 심볼릭 링크면 삭제를 거부한다", async () => {
+  it("Error(vault 서브트리 탈출): adde 가 vault 밖을 가리키는 심볼릭 링크면 삭제를 거부한다", async (ctx) => {
     seedProject("proj-escape", 1);
     const addeDir = path.join(roots.vaultRoot, "adde");
-    const outsideTarget = fs.mkdtempSync(path.join(tmpdir(), "adde-escape-target-"));
+    const outsideTarget = makeAuxiliaryDirectory(ctx, "adde-escape-target-");
     const escapeProjDir = path.join(outsideTarget, "projects", "proj-escape");
     fs.mkdirSync(escapeProjDir, { recursive: true });
     fs.writeFileSync(path.join(escapeProjDir, "sentinel.txt"), "outside data");
@@ -387,18 +394,14 @@ describe("SC-081: 삭제 대상 일부 실패는 남은 경로를 열거하고 �
     const __q = queuedLineInput(["FACTORY RESET"]);
     const prompter = createPrompter({ input: __q.stream, output });
     __q.arm(prompter);
-    try {
-      const { code, text } = await runFactoryReset([], {
-        interactive: true,
-        prompter,
-        reset: deps,
-      });
-      expect(code).not.toBe(0);
-      expect(text).toMatch(/vault 서브트리 경로가 실제로는 vault 의 ADDE 폴더 밖을 가리킵니다/);
-      expect(fs.existsSync(path.join(escapeProjDir, "sentinel.txt"))).toBe(true);
-    } finally {
-      fs.rmSync(outsideTarget, { recursive: true, force: true });
-    }
+    const { code, text } = await runFactoryReset([], {
+      interactive: true,
+      prompter,
+      reset: deps,
+    });
+    expect(code).not.toBe(0);
+    expect(text).toMatch(/vault 서브트리 경로가 실제로는 vault 의 ADDE 폴더 밖을 가리킵니다/);
+    expect(fs.existsSync(path.join(escapeProjDir, "sentinel.txt"))).toBe(true);
   }, 15000);
 });
 
@@ -419,12 +422,12 @@ function linkExists(p: string): boolean {
 }
 
 describe("SC-081: 삭제 대상 일부 실패는 남은 경로를 열거하고 실패 종료한다", () => {
-  it("Error(중간 구성요소 링크): adde/projects 가 vault 밖 링크면 삭제를 거부하고 그 프로젝트의 설정 루트도 남긴다", async () => {
+  it("Error(중간 구성요소 링크): adde/projects 가 vault 밖 링크면 삭제를 거부하고 그 프로젝트의 설정 루트도 남긴다", async (ctx) => {
     // GAP-030 (b) 실측 회귀 클래스 — 종전 가드는 `<vault>` 와 `<vault>/adde` 만 realpath 해서
     // `adde/projects` 가 링크면 "inside" 로 통과했고 rm 이 링크를 따라가 vault 밖을 재귀 삭제했다.
     seedProject("proj-mid", 1);
     const projectsDir = path.join(roots.vaultRoot, "adde", "projects");
-    const outsideTarget = fs.mkdtempSync(path.join(tmpdir(), "adde-mid-target-"));
+    const outsideTarget = makeAuxiliaryDirectory(ctx, "adde-mid-target-");
     const outsideProjDir = path.join(outsideTarget, "proj-mid");
     fs.mkdirSync(outsideProjDir, { recursive: true });
     fs.writeFileSync(path.join(outsideProjDir, "sentinel.txt"), "outside data");
@@ -450,16 +453,15 @@ describe("SC-081: 삭제 대상 일부 실패는 남은 경로를 열거하고 �
       expect(text).not.toMatch(/초기화 완료/); // 제거 보고(removedProjects)에 올라가지 않는다.
     } finally {
       fs.rmSync(projectsDir, { force: true });
-      fs.rmSync(outsideTarget, { recursive: true, force: true });
     }
   }, 15000);
 
-  it("Error(대상 자신 링크): <vault>/adde/projects/<proj> 가 링크면 링크도 지우지 않고 거부한다", async () => {
+  it("Error(대상 자신 링크): <vault>/adde/projects/<proj> 가 링크면 링크도 지우지 않고 거부한다", async (ctx) => {
     // rm 은 링크 경로에 대해 링크만 지우므로(실측) 데이터 탈출이 실증되는 케이스는 아니다 —
     // 가드가 대상 자신을 해석하는지에 대한 fail-closed 심층 방어 회귀다(development run-028 유보 동형).
     seedProject("proj-self", 1);
     const targetDir = path.join(roots.vaultRoot, "adde", "projects", "proj-self");
-    const outsideTarget = fs.mkdtempSync(path.join(tmpdir(), "adde-self-target-"));
+    const outsideTarget = makeAuxiliaryDirectory(ctx, "adde-self-target-");
     fs.writeFileSync(path.join(outsideTarget, "sentinel.txt"), "outside data");
     fs.rmSync(targetDir, { recursive: true, force: true });
     fs.symlinkSync(outsideTarget, targetDir, "dir");
@@ -482,15 +484,14 @@ describe("SC-081: 삭제 대상 일부 실패는 남은 경로를 열거하고 �
       expect(text).toMatch(/설정 삭제를 모두 보류했습니다/);
     } finally {
       fs.rmSync(targetDir, { force: true });
-      fs.rmSync(outsideTarget, { recursive: true, force: true });
     }
   }, 15000);
 
-  it("Error(혼합): 같은 vault 의 정상 프로젝트만 삭제되고 거부된 프로젝트는 vault·설정 모두 남는다", async () => {
+  it("Error(혼합): 같은 vault 의 정상 프로젝트만 삭제되고 거부된 프로젝트는 vault·설정 모두 남는다", async (ctx) => {
     seedProject("proj-good", 1);
     seedProject("proj-bad", 1);
     const badVaultDir = path.join(roots.vaultRoot, "adde", "projects", "proj-bad");
-    const outsideTarget = fs.mkdtempSync(path.join(tmpdir(), "adde-mixed-target-"));
+    const outsideTarget = makeAuxiliaryDirectory(ctx, "adde-mixed-target-");
     fs.writeFileSync(path.join(outsideTarget, "sentinel.txt"), "outside data");
     fs.rmSync(badVaultDir, { recursive: true, force: true });
     fs.symlinkSync(outsideTarget, badVaultDir, "dir");
@@ -515,19 +516,18 @@ describe("SC-081: 삭제 대상 일부 실패는 남은 경로를 열거하고 �
       expect(fs.existsSync(path.join(roots.vaultRoot, "adde"))).toBe(true);
     } finally {
       fs.rmSync(badVaultDir, { force: true });
-      fs.rmSync(outsideTarget, { recursive: true, force: true });
     }
   }, 15000);
 });
 
 describe("SC-082: 설정 밖 vault 잔존물(stray)은 자동 삭제하지 않고 별도 확인한다", () => {
-  it("Error(stray 링크 경유): <vault>/adde 가 vault 밖 링크면 동의해도 stray 삭제를 거부한다", async () => {
+  it("Error(stray 링크 경유): <vault>/adde 가 vault 밖 링크면 동의해도 stray 삭제를 거부한다", async (ctx) => {
     // GAP-030 (b) 는 6단계 stray 삭제에 가드 호출이 아예 없어 `deleteStrays:true` 에서 vault 밖
     // 파일이 실제로 삭제됨을 실측했다 — 그 입력을 그대로 재현한다(경로 구성요소가 링크라 rm 이
     // 링크가 아닌 실제 외부 디렉터리를 재귀 삭제한다).
     seedProject("proj-anchor", 0);
     const addeDir = path.join(roots.vaultRoot, "adde");
-    const outsideTarget = fs.mkdtempSync(path.join(tmpdir(), "adde-stray-target-"));
+    const outsideTarget = makeAuxiliaryDirectory(ctx, "adde-stray-target-");
     const outsideStrayDir = path.join(outsideTarget, "projects", "stray-proj");
     fs.mkdirSync(outsideStrayDir, { recursive: true });
     fs.writeFileSync(path.join(outsideStrayDir, "sentinel.txt"), "outside data");
@@ -553,16 +553,15 @@ describe("SC-082: 설정 밖 vault 잔존물(stray)은 자동 삭제하지 않�
       expect(fs.existsSync(path.join(roots.base, "projects", "proj-anchor"))).toBe(true);
     } finally {
       fs.rmSync(addeDir, { force: true });
-      fs.rmSync(outsideTarget, { recursive: true, force: true });
     }
   }, 15000);
 });
 
 describe("SC-076: 초기화는 설정·vault ADDE 서브트리를 지우고 vault 루트·밖 파일은 보존한다", () => {
-  it("Edge(vault 루트가 링크): vault 자체가 심볼릭 링크여도 정상 삭제되고 링크·루트 사용자 파일은 남는다", async () => {
+  it("Edge(vault 루트가 링크): vault 자체가 심볼릭 링크여도 정상 삭제되고 링크·루트 사용자 파일은 남는다", async (ctx) => {
     // 가드가 vaultRoot 도 realpath 하므로 링크 vault 는 과차단되지 않아야 한다(대상 자신 해석으로
     // 바꾼 수정이 정상 경로를 깨뜨리지 않았는지의 회귀 가드).
-    const linkParent = fs.mkdtempSync(path.join(tmpdir(), "adde-linkvault-"));
+    const linkParent = makeAuxiliaryDirectory(ctx, "adde-linkvault-");
     const realVault = path.join(linkParent, "real-vault");
     const linkVault = path.join(linkParent, "link-vault");
     fs.mkdirSync(realVault, { recursive: true });
@@ -582,16 +581,12 @@ describe("SC-076: 초기화는 설정·vault ADDE 서브트리를 지우고 vaul
     const __q = queuedLineInput(["FACTORY RESET"]);
     const prompter = createPrompter({ input: __q.stream, output });
     __q.arm(prompter);
-    try {
-      const { code } = await runFactoryReset([], { interactive: true, prompter, reset: deps });
-      expect(code).toBe(0);
-      expect(fs.existsSync(path.join(realVault, "adde", "projects", "proj-linkvault"))).toBe(false);
-      expect(fs.existsSync(path.join(roots.base, "projects", "proj-linkvault"))).toBe(false);
-      expect(linkExists(linkVault)).toBe(true);
-      expect(fs.existsSync(userFile)).toBe(true);
-    } finally {
-      fs.rmSync(linkParent, { recursive: true, force: true });
-    }
+    const { code } = await runFactoryReset([], { interactive: true, prompter, reset: deps });
+    expect(code).toBe(0);
+    expect(fs.existsSync(path.join(realVault, "adde", "projects", "proj-linkvault"))).toBe(false);
+    expect(fs.existsSync(path.join(roots.base, "projects", "proj-linkvault"))).toBe(false);
+    expect(linkExists(linkVault)).toBe(true);
+    expect(fs.existsSync(userFile)).toBe(true);
   }, 15000);
 
   it("Edge(vault 서브트리 부재): 지울 대상이 없는 프로젝트는 실패 0건으로 설정 루트만 삭제된다", async () => {
@@ -653,12 +648,13 @@ describe("SC-081: 삭제 대상 일부 실패는 남은 경로를 열거하고 �
 // 실측한 회귀 클래스(vault 부재 → failures 0 · exit 0 으로 설정만 삭제)에서 그대로 뽑았다.
 // 신규 SC 채번 없음 — 기존 SC 의 Edge/Error 로 매핑한다(test-cases.md 갱신은 AUTHORING 소관).
 
-/** 반드시 존재하지 않는 tmp 경로 — mkdtemp 로 유일성을 얻은 뒤 지워 부재를 보장한다(다른 테스트·잔존
- * 디렉터리와 이름이 겹쳐 "우연히 존재" 하는 상태를 만들지 않는다). */
-function reserveMissingPath(prefix: string): string {
-  const dir = fs.mkdtempSync(path.join(tmpdir(), prefix));
-  fs.rmSync(dir, { recursive: true, force: true });
-  return dir;
+/** 새 사례 폴더 안에서 소비자에게 넘길 이름의 부재를 확인한다. */
+function reserveMissingPath(ctx: TestContext, name: string): string {
+  const missing = path.join(openTestDirectory(ctx.onTestFinished), name);
+  if (fs.lstatSync(missing, { throwIfNoEntry: false }) !== undefined) {
+    throw new Error(`비어 있어야 할 시험 경로에 항목이 있습니다: ${missing}`);
+  }
+  return missing;
 }
 
 /** conf 는 정상이나 vault 를 해석할 수 없는 프로젝트 — 설정 루트만 만들고 vault 는 만들지 않는다. */
@@ -671,8 +667,8 @@ function seedProjectUnresolvableVault(proj: string, vaultPath: string): string {
 }
 
 describe("SC-079: 대화형 실행은 인벤토리 표시 후 고정 문구 타이핑을 요구한다", () => {
-  it("Edge(vault 해석 불가 표시 + 아니오): 경로·사유가 인벤토리에 표시되고 별도 질의에 아니오면 설정이 보존된다", async () => {
-    const missingVault = reserveMissingPath("adde-missing-vault-");
+  it("Edge(vault 해석 불가 표시 + 아니오): 경로·사유가 인벤토리에 표시되고 별도 질의에 아니오면 설정이 보존된다", async (ctx) => {
+    const missingVault = reserveMissingPath(ctx, "adde-missing-vault-");
     const projRoot = seedProjectUnresolvableVault("proj-novault", missingVault);
     const { deps } = makeFakeFactoryResetDeps(roots.base);
     const { createPrompter } = await import("../../src/cli/prompt.js");
@@ -694,10 +690,10 @@ describe("SC-079: 대화형 실행은 인벤토리 표시 후 고정 문구 타�
     expect(fs.existsSync(missingVault)).toBe(false); // vault 쪽은 어느 분기에서도 열지 않는다.
   }, 15000);
 
-  it("Edge(빈 입력 = 기본 아니오): 라벨이 (y/N) 이고 그대로 Enter 하면 설정이 보존된다", async () => {
+  it("Edge(빈 입력 = 기본 아니오): 라벨이 (y/N) 이고 그대로 Enter 하면 설정이 보존된다", async (ctx) => {
     // CV-6 — 라벨의 기본값 방향과 실제 판정이 일치해야 한다(라벨만 (y/N) 이고 빈 입력이 삭제로
     // 흐르면 파괴적 조작이 무입력으로 일어난다).
-    const missingVault = reserveMissingPath("adde-missing-vault-default-");
+    const missingVault = reserveMissingPath(ctx, "adde-missing-vault-default-");
     const projRoot = seedProjectUnresolvableVault("proj-default-n", missingVault);
     const { deps } = makeFakeFactoryResetDeps(roots.base);
     const { createPrompter } = await import("../../src/cli/prompt.js");
@@ -714,21 +710,21 @@ describe("SC-079: 대화형 실행은 인벤토리 표시 후 고정 문구 타�
 
   it.skipIf(process.getuid?.() === 0)(
     "Edge(권한 거부 사유): vault 상위가 접근 불가면 사유가 '권한 거부' 로 표시된다",
-    async () => {
+    async (ctx) => {
       // root 로 실행하면 mode 000 디렉터리도 통과해 EACCES 가 발생하지 않으므로(POSIX — 권한
       // 검사 면제) 그 환경에서는 이 사유를 재현할 수 없어 건너뛴다.
-      const lockedParent = fs.mkdtempSync(path.join(tmpdir(), "adde-locked-vault-"));
+      const lockedParent = makeAuxiliaryDirectory(ctx, "adde-locked-vault-");
       const lockedVault = path.join(lockedParent, "vault");
       fs.mkdirSync(lockedVault, { recursive: true });
       fs.chmodSync(lockedParent, 0o000);
-      const projRoot = seedProjectUnresolvableVault("proj-noaccess", lockedVault);
-      const { deps } = makeFakeFactoryResetDeps(roots.base);
-      const { createPrompter } = await import("../../src/cli/prompt.js");
-      const sink = captureSink();
-      const __q = queuedLineInput(["FACTORY RESET", "n"]);
-      const prompter = createPrompter({ input: __q.stream, output: sink.output });
-      __q.arm(prompter);
       try {
+        const projRoot = seedProjectUnresolvableVault("proj-noaccess", lockedVault);
+        const { deps } = makeFakeFactoryResetDeps(roots.base);
+        const { createPrompter } = await import("../../src/cli/prompt.js");
+        const sink = captureSink();
+        const __q = queuedLineInput(["FACTORY RESET", "n"]);
+        const prompter = createPrompter({ input: __q.stream, output: sink.output });
+        __q.arm(prompter);
         const { code, text } = await runFactoryReset([], {
           interactive: true,
           prompter,
@@ -739,16 +735,15 @@ describe("SC-079: 대화형 실행은 인벤토리 표시 후 고정 문구 타�
         expect(fs.existsSync(projRoot)).toBe(true);
       } finally {
         fs.chmodSync(lockedParent, 0o755);
-        fs.rmSync(lockedParent, { recursive: true, force: true });
       }
     },
     15000,
   );
 
-  it("Edge(삭제 대상 0 + 해석 불가만): 조기 종료하지 않고 확인 절차까지 진행한다", async () => {
+  it("Edge(삭제 대상 0 + 해석 불가만): 조기 종료하지 않고 확인 절차까지 진행한다", async (ctx) => {
     // 조기 종료 조건에서 vaultUnresolvable 을 빼면 이 프로젝트의 존재조차 사용자에게 보고되지
     // 않는다(조용한 무동작) — 그 분기를 닫는 회귀 가드다.
-    const missingVault = reserveMissingPath("adde-missing-vault-only-");
+    const missingVault = reserveMissingPath(ctx, "adde-missing-vault-only-");
     seedProjectUnresolvableVault("proj-only-novault", missingVault);
     const { deps } = makeFakeFactoryResetDeps(roots.base);
     const { createPrompter } = await import("../../src/cli/prompt.js");
@@ -767,8 +762,8 @@ describe("SC-079: 대화형 실행은 인벤토리 표시 후 고정 문구 타�
 });
 
 describe("SC-076: 초기화는 설정·vault ADDE 서브트리를 지우고 vault 루트·밖 파일은 보존한다", () => {
-  it("Edge(vault 해석 불가 + 동의): 설정 루트만 삭제되고 vault 경로는 열지 않는다", async () => {
-    const missingVault = reserveMissingPath("adde-missing-vault-yes-");
+  it("Edge(vault 해석 불가 + 동의): 설정 루트만 삭제되고 vault 경로는 열지 않는다", async (ctx) => {
+    const missingVault = reserveMissingPath(ctx, "adde-missing-vault-yes-");
     const projRoot = seedProjectUnresolvableVault("proj-cfgonly", missingVault);
     const { deps } = makeFakeFactoryResetDeps(roots.base);
     const { createPrompter } = await import("../../src/cli/prompt.js");
@@ -786,9 +781,9 @@ describe("SC-076: 초기화는 설정·vault ADDE 서브트리를 지우고 vaul
     expect(fs.existsSync(path.dirname(missingVault))).toBe(true);
   }, 15000);
 
-  it("Edge(혼합): 정상 프로젝트는 vault·설정 모두 삭제되고 해석 불가 프로젝트는 설정이 남는다", async () => {
+  it("Edge(혼합): 정상 프로젝트는 vault·설정 모두 삭제되고 해석 불가 프로젝트는 설정이 남는다", async (ctx) => {
     seedProject("proj-normal", 1);
-    const missingVault = reserveMissingPath("adde-missing-vault-mixed-");
+    const missingVault = reserveMissingPath(ctx, "adde-missing-vault-mixed-");
     const novaultRoot = seedProjectUnresolvableVault("proj-mixed-novault", missingVault);
     const { deps } = makeFakeFactoryResetDeps(roots.base);
     const { createPrompter } = await import("../../src/cli/prompt.js");
@@ -810,12 +805,12 @@ describe("SC-076: 초기화는 설정·vault ADDE 서브트리를 지우고 vaul
 });
 
 describe("SC-081: 삭제 대상 일부 실패는 남은 경로를 열거하고 실패 종료한다", () => {
-  it("Error(실행 시점 해석 실패): 인벤토리 후 vault 가 사라지면 vault·설정 삭제를 모두 보류한다", async () => {
+  it("Error(실행 시점 해석 실패): 인벤토리 후 vault 가 사라지면 vault·설정 삭제를 모두 보류한다", async (ctx) => {
     // 사용자가 동의한 것은 "인벤토리에 표시된 상태" 에 대한 삭제다 — 확인과 실행 사이에 vault 가
     // 해석 불가가 되면 삭제 반경을 확정할 수 없으므로 fail-closed 로 거부해야 한다. 이 경합은 CLI
     // 관통으로는 주입 지점이 없어(확인과 실행 사이에 훅이 없다) 코어를 직접 호출해 재현한다 —
     // 이 파일 최초의 코어 직접 호출이다.
-    const caseVault = fs.mkdtempSync(path.join(tmpdir(), "adde-runtime-gone-vault-"));
+    const caseVault = makeAuxiliaryDirectory(ctx, "adde-runtime-gone-vault-");
     const movedVault = `${caseVault}-moved`;
     writeMinimalProjectConf(roots.base, "proj-runtime-gone", { vault: caseVault });
     const projRoot = path.join(roots.base, "projects", "proj-runtime-gone");
@@ -825,31 +820,26 @@ describe("SC-081: 삭제 대상 일부 실패는 남은 경로를 열거하고 �
     });
     const { deps } = makeFakeFactoryResetDeps(roots.base);
     const core = await import("../../src/core/factory-reset.js");
-    try {
-      const inv = await core.buildResetInventory(deps);
-      // 인벤토리 시점엔 정상 해석된다(해석 불가 분류 대상이 아니다).
-      expect(inv.vaultUnresolvable).toHaveLength(0);
-      expect(inv.projects.map((p) => p.proj)).toContain("proj-runtime-gone");
-      fs.renameSync(caseVault, movedVault); // 확인과 실행 사이에 vault 가 사라진다.
-      const report = await core.executeFactoryReset(
-        inv,
-        { deleteStrays: false, deleteConfigOfUnresolvableVault: false },
-        deps,
-      );
-      expect(report.failures.map((f) => f.reason).join("\n")).toMatch(
-        /vault 경로를 해석할 수 없습니다/,
-      );
-      expect(report.removedProjects).not.toContain("proj-runtime-gone");
-      expect(report.removedVaultSubtrees).toHaveLength(0);
-      expect(fs.existsSync(projRoot)).toBe(true); // 설정 루트 생존 — 재실행으로 재시도 가능.
-      // 옮겨간 vault 데이터는 그대로 남는다(삭제 반경 미확정 상태에서 아무것도 지우지 않는다).
-      expect(
-        fs.existsSync(path.join(movedVault, "adde", "projects", "proj-runtime-gone", "sessions")),
-      ).toBe(true);
-    } finally {
-      fs.rmSync(caseVault, { recursive: true, force: true });
-      fs.rmSync(movedVault, { recursive: true, force: true });
-    }
+    const inv = await core.buildResetInventory(deps);
+    // 인벤토리 시점엔 정상 해석된다(해석 불가 분류 대상이 아니다).
+    expect(inv.vaultUnresolvable).toHaveLength(0);
+    expect(inv.projects.map((p) => p.proj)).toContain("proj-runtime-gone");
+    fs.renameSync(caseVault, movedVault); // 확인과 실행 사이에 vault 가 사라진다.
+    const report = await core.executeFactoryReset(
+      inv,
+      { deleteStrays: false, deleteConfigOfUnresolvableVault: false },
+      deps,
+    );
+    expect(report.failures.map((f) => f.reason).join("\n")).toMatch(
+      /vault 경로를 해석할 수 없습니다/,
+    );
+    expect(report.removedProjects).not.toContain("proj-runtime-gone");
+    expect(report.removedVaultSubtrees).toHaveLength(0);
+    expect(fs.existsSync(projRoot)).toBe(true); // 설정 루트 생존 — 재실행으로 재시도 가능.
+    // 옮겨간 vault 데이터는 그대로 남는다(삭제 반경 미확정 상태에서 아무것도 지우지 않는다).
+    expect(
+      fs.existsSync(path.join(movedVault, "adde", "projects", "proj-runtime-gone", "sessions")),
+    ).toBe(true);
   }, 15000);
 });
 
@@ -982,10 +972,10 @@ describe("SC-082: 설정 밖 vault 잔존물(stray)은 자동 삭제하지 않�
 });
 
 describe("SC-079: 대화형 실행은 인벤토리 표시 후 고정 문구 타이핑을 요구한다", () => {
-  it("Edge(vault 값 위조): conf 의 vault 이름에 CR·ANSI CSI 가 있어도 한 줄로 접히고 삭제는 원문 경로로 일어난다", async () => {
+  it("Edge(vault 값 위조): conf 의 vault 이름에 CR·ANSI CSI 가 있어도 한 줄로 접히고 삭제는 원문 경로로 일어난다", async (ctx) => {
     // 표시값만 접고 삭제 경로는 원문을 쓰는 계약의 양방향 회귀 — 접은 문자열로 지우면 화면과 다른
     // 경로를 지우고, 접지 않으면 ANSI CSI(줄 지우기)로 삭제 반경을 오판시킬 수 있다.
-    const forgeParent = fs.mkdtempSync(path.join(tmpdir(), "adde-forge-vault-"));
+    const forgeParent = makeAuxiliaryDirectory(ctx, "adde-forge-vault-");
     const forgedName = "vault\r\u001b[2K삭제할 대상이 없습니다";
     const forgedVault = path.join(forgeParent, forgedName);
     fs.mkdirSync(path.join(forgedVault, "adde", "projects", "proj-forge", "sessions"), {
@@ -995,22 +985,18 @@ describe("SC-079: 대화형 실행은 인벤토리 표시 후 고정 문구 타�
     fs.mkdirSync(path.join(roots.base, "projects", "proj-forge", "sessions.d"), {
       recursive: true,
     });
-    try {
-      const { code, text } = await runInteractive(["FACTORY RESET"]);
-      expect(code).toBe(0);
-      expect(controlCharsExceptNewline(text)).toEqual([]);
-      const lines = text.split("\n");
-      const projLines = lines.filter((l) => l.startsWith("  - proj-forge "));
-      expect(projLines).toHaveLength(1);
-      expect(projLines[0]).toMatch(/삭제할 대상이 없습니다\)$/); // 접혀서 같은 줄에 남는다.
-      expect(lines.filter((l) => l.trim() === "삭제할 대상이 없습니다")).toHaveLength(0);
-      // 삭제는 원문 경로 기준 — 접은 경로는 삭제·생성 대상이 되지 않는다.
-      expect(fs.existsSync(path.join(forgedVault, "adde"))).toBe(false);
-      expect(fs.readdirSync(forgeParent)).toEqual([forgedName]);
-      expect(fs.existsSync(path.join(roots.base, "projects", "proj-forge"))).toBe(false);
-    } finally {
-      fs.rmSync(forgeParent, { recursive: true, force: true });
-    }
+    const { code, text } = await runInteractive(["FACTORY RESET"]);
+    expect(code).toBe(0);
+    expect(controlCharsExceptNewline(text)).toEqual([]);
+    const lines = text.split("\n");
+    const projLines = lines.filter((l) => l.startsWith("  - proj-forge "));
+    expect(projLines).toHaveLength(1);
+    expect(projLines[0]).toMatch(/삭제할 대상이 없습니다\)$/); // 접혀서 같은 줄에 남는다.
+    expect(lines.filter((l) => l.trim() === "삭제할 대상이 없습니다")).toHaveLength(0);
+    // 삭제는 원문 경로 기준 — 접은 경로는 삭제·생성 대상이 되지 않는다.
+    expect(fs.existsSync(path.join(forgedVault, "adde"))).toBe(false);
+    expect(fs.readdirSync(forgeParent)).toEqual([forgedName]);
+    expect(fs.existsSync(path.join(roots.base, "projects", "proj-forge"))).toBe(false);
   }, 15000);
 
   it("Edge(디렉터리 이름 위조): 불안전 이름에 실개행이 있어도 해석 불가 열거가 한 줄로 접힌다", async () => {

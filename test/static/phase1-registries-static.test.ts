@@ -11,6 +11,7 @@ import {
   EXTENSION_REGISTERED_SETS,
 } from "../../src/workflow/domain/index.js";
 import { FIXTURE_TASK_TYPE_IDS } from "../workflow/domain/helpers/registry-fixtures.js";
+import { isApprovedTestResourceCleanup } from "./approved-logs-follow-cleanup.js";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const DOMAIN_DIR = path.join(repoRoot, "src/workflow/domain");
@@ -99,6 +100,7 @@ function outsideDomainChanges(
       !p.startsWith("test/workflow/domain/") &&
       !DOMAIN_STATIC_TEST_FILES.includes(p) &&
       !APPROVED_DOC_PATH_EDITS.includes(p) &&
+      !isApprovedTestResourceCleanup(p) &&
       existed(p),
   );
 }

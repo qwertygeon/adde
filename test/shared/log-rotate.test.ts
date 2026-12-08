@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
+import { openTestDirectory } from "../helpers/owned-test-directory.js";
 import {
   rotateGenerations,
   DEFAULT_LOG_MAX_BYTES,
@@ -15,13 +15,9 @@ import type { RotateConfig, RotateDeps } from "../../src/shared/log-rotate.js";
 let tmpDir: string;
 let logPath: string;
 
-beforeEach(() => {
-  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "adde-log-rotate-"));
+beforeEach(({ onTestFinished }) => {
+  tmpDir = openTestDirectory(onTestFinished);
   logPath = path.join(tmpDir, "app.log");
-});
-
-afterEach(() => {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
 describe("상수", () => {

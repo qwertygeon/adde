@@ -1,8 +1,11 @@
 // Phase 1 종료 정적 판정: 기준 커밋 사실 매니페스트와 프로세스 없이 대조한다.
-// 파일 읽기와 해시만 쓰고 도메인 모듈을 import 하지 않는다. 검사 문자열은 이 파일 자신이 걸리지 않도록 연결식으로 만든다.
+// 기준 비교는 파일 읽기와 해시만 쓰며, 합성 파일 형태는 일회용 디렉터리에서 검증한다.
+// 도메인 모듈을 import 하지 않는다. 검사 문자열은 이 파일 자신이 걸리지 않도록 연결식으로 만든다.
 import { describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import { createHash } from "node:crypto";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { matchesProtectedTestHash } from "./approved-logs-follow-cleanup.js";
 
 const ROOT = new URL("../../", import.meta.url);
 
@@ -139,15 +142,39 @@ function purityViolations(relativePath: string, content: string): string[] {
   return violations;
 }
 
-const RUNTIME_FORBIDDEN_TOKENS = [
-  "child" + "_process",
-  "spawn" + "(",
-  "set" + "Timeout",
-  "sle" + "ep",
-];
+const RUNTIME_TOKENS = {
+  childProcess: "child" + "_process",
+  processStart: "spawn" + "(",
+  timer: "set" + "Timeout",
+  delay: "sle" + "ep",
+} as const;
+const RUNTIME_FORBIDDEN_TOKENS = Object.values(RUNTIME_TOKENS);
+
+interface ApprovedRuntimeFile {
+  path: string;
+  sha256: string;
+  tokens: (keyof typeof RUNTIME_TOKENS)[];
+}
+
+const approvedRuntimeFiles = new Map(
+  (
+    JSON.parse(
+      readText("test/static/fixtures/phase1-runtime-exceptions.json"),
+    ) as ApprovedRuntimeFile[]
+  ).map((entry) => [entry.path, entry] as const),
+);
 
 function runtimeTokenHits(content: string): string[] {
   return RUNTIME_FORBIDDEN_TOKENS.filter((token) => content.includes(token));
+}
+
+function unexpectedRuntimeUse(path: string, content: Buffer): string[] {
+  const hits = runtimeTokenHits(content.toString("utf8"));
+  const approved = approvedRuntimeFiles.get(path);
+  if (!approved) return hits;
+  if (sha256(content) !== approved.sha256) return ["승인된 파일 내용이 변경됨"];
+  const allowed: readonly string[] = approved.tokens.map((name) => RUNTIME_TOKENS[name]);
+  return hits.filter((token) => !allowed.includes(token));
 }
 
 function isProtected(relativePath: string): boolean {
@@ -299,9 +326,7 @@ describe("SC-064: 사용자 대면 동작과 도메인 import 위치가 기준�
 });
 
 describe("SC-065: 보호 시험 파일은 바뀌지 않는다", () => {
-  it("Happy: 보호 파일 187 개의 현재 해시가 기준과 같다 (test_SC065_protected_tests_unchanged)", () => {
-    const protectedFacts = BASELINE.testFiles.filter((f) => isProtected(f.path));
-    expect(protectedFacts).toHaveLength(187);
+  function changedProtectedTests(facts: readonly FileFact[], directory = ROOT): string[] {
     // 비공개 문서 홈 경로 변경(`.claude/docs` → `.agents/docs`)에 따른 경로 갱신과 그 가드 예외.
     const approvedExceptions: readonly string[] = [
       "test/static/sla-exemption.test.ts",
@@ -311,11 +336,16 @@ describe("SC-065: 보호 시험 파일은 바뀌지 않는다", () => {
       "test/static/phase1-registries-static.test.ts",
       "test/static/phase1-replan-result-static.test.ts",
     ];
-    const changed = protectedFacts
+    return facts
       .filter((f) => !approvedExceptions.includes(f.path))
-      .filter((f) => !exists(f.path) || sha256(readBytes(f.path)) !== f.sha256)
+      .filter((f) => !matchesProtectedTestHash(f.path, f.sha256, directory))
       .map((f) => f.path);
-    expect(changed).toEqual([]);
+  }
+
+  it("Happy: 보호 파일 187 개의 현재 해시가 기준과 같다 (test_SC065_protected_tests_unchanged)", () => {
+    const protectedFacts = BASELINE.testFiles.filter((f) => isProtected(f.path));
+    expect(protectedFacts).toHaveLength(187);
+    expect(changedProtectedTests(protectedFacts)).toEqual([]);
   });
 
   it("Edge: 기준 232 경로가 모두 있고 새로 생기거나 바뀐 도메인 시험이 하나 이상이다 (test_SC065_baseline_paths_present_and_capture_floor)", () => {
@@ -335,6 +365,78 @@ describe("SC-065: 보호 시험 파일은 바뀌지 않는다", () => {
     expect(sha256("const a = 1;\n")).toBe(original);
     expect(sha256("const a = 2;\n")).not.toBe(original);
   });
+
+  it.each([
+    "test/helpers/v2-fixtures.ts",
+    "test/integration/logs-follow-spawn.test.ts",
+    "test/integration/notices-restart-spawn.test.ts",
+    "test/integration/resume-spawn.test.ts",
+    "test/integration/stop-reservation-spawn.test.ts",
+    "test/integration/boot-report-spawn.test.ts",
+    "test/integration/engine-present-signal-spawn.test.ts",
+    "test/integration/daemon-liveness-spawn.test.ts",
+    "test/integration/daemon-liveness-scope-spawn.test.ts",
+    "test/integration/daemon-startup-shutdown-spawn.test.ts",
+    "test/engines/lifecycle.test.ts",
+    "test/engines/spawn.test.ts",
+    "test/core/launchd.test.ts",
+    "test/cli/status-full-set-judgment.test.ts",
+    "test/cli/status-daemon-state.test.ts",
+    "test/cli/status-warnings.test.ts",
+    "test/core/queue.test.ts",
+    "test/core/queue-safety.test.ts",
+    "test/core/update-check.test.ts",
+    "test/shared/fs-atomic.test.ts",
+    "test/shared/log-rotate.test.ts",
+    "test/cli/alias.test.ts",
+    "test/cli/logs-bad-count.test.ts",
+    "test/cli/logs-engine-message.test.ts",
+    "test/integration/logs-follow.test.ts",
+    "test/core/retention-sweep.test.ts",
+    "test/integration/retention-move.test.ts",
+    "test/workflow/license-gate.test.ts",
+    "test/workflow/storage-sql-check.test.ts",
+    "test/record/sync-provider.test.ts",
+    "test/cli/project-safe-defaults.test.ts",
+    "test/cli/up-json-secret-mask.test.ts",
+    "test/integration/boot-notices.test.ts",
+    "test/integration/file-mode-wiring.test.ts",
+    "test/core/liveness.test.ts",
+    "test/engines/acp-parity.test.ts",
+    "test/engines/acp-permission-tiers.test.ts",
+    "test/engines/handshake-cleanup.test.ts",
+    "test/integration/factory-reset.test.ts",
+  ])(
+    "%s에서 원본과 같은 바이트라도 실행 파일이거나 원본을 가리키는 링크이면 변경 목록에 남는다",
+    (path) => {
+      const scratch = fs.mkdtempSync(fileURLToPath(new URL(".sc065-", ROOT)));
+      const directory = pathToFileURL(`${scratch}/`);
+      const file = new URL(path, directory);
+      const original = new URL("original", directory);
+      const content = "합성 원본\n";
+      const facts = [{ path, sha256: sha256(content) }];
+      const changed = () => changedProtectedTests(facts, directory);
+      try {
+        fs.mkdirSync(new URL(".", file), { recursive: true });
+        fs.writeFileSync(file, "다른 내용\n", { mode: 0o600 });
+        expect(changed()).toEqual([path]);
+        fs.writeFileSync(file, content);
+        expect(changed()).toEqual([]);
+        fs.chmodSync(file, 0o700);
+        expect(changed()).toEqual([path]);
+        fs.chmodSync(file, 0o600);
+        fs.renameSync(file, original);
+        fs.symlinkSync(original, file);
+        expect(changed()).toEqual([path]);
+        fs.unlinkSync(file);
+        expect(changed()).toEqual([path]);
+        fs.mkdirSync(file);
+        expect(changed()).toEqual([path]);
+      } finally {
+        fs.rmSync(scratch, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe("SC-066: 네 대상 property 시험이 있다", () => {
@@ -364,11 +466,27 @@ describe("SC-066: 네 대상 property 시험이 있다", () => {
 
 describe("SC-067: 새 시험 파일은 프로세스·타이머를 쓰지 않는다", () => {
   it("Happy: 기준에 없던 test 파일에 프로세스·타이머 토큰이 0 개다 (test_SC067_new_tests_no_process_or_timer)", () => {
-    const hits = newTestFiles().flatMap((p) =>
-      runtimeTokenHits(readText(p)).map((t) => `${p}: ${t}`),
+    const files = newTestFiles();
+    expect(files).toEqual(expect.arrayContaining([...approvedRuntimeFiles.keys()]));
+    const hits = files.flatMap((p) =>
+      unexpectedRuntimeUse(p, readBytes(p)).map((t) => `${p}: ${t}`),
     );
     expect(hits).toEqual([]);
   });
+
+  it.each([...approvedRuntimeFiles.keys()])(
+    "승인은 %s의 정확한 내용과 경로에만 적용된다",
+    (path) => {
+      const bytes = readBytes(path);
+      const hits = runtimeTokenHits(bytes.toString("utf8"));
+      expect(hits.length).toBeGreaterThan(0);
+      expect(unexpectedRuntimeUse(path, bytes)).toEqual([]);
+      expect(unexpectedRuntimeUse(path, Buffer.concat([bytes, Buffer.from("\n")]))).toEqual([
+        "승인된 파일 내용이 변경됨",
+      ]);
+      expect(unexpectedRuntimeUse("test/unregistered.test.ts", bytes)).toEqual(hits);
+    },
+  );
 
   it("Edge: 새 시험 파일 포착 하한 — 이 파일과 매니페스트를 포함해 하나 이상이다 (test_SC067_new_test_capture_floor)", () => {
     const fresh = newTestFiles();

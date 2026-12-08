@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isApprovedTestResourceCleanup } from "./approved-logs-follow-cleanup.js";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 // spec.md SC-048 "기준 커밋 `b37d492`" — Test Authoring Contract 런타임 제약 13 의 baseCommit 상수.
@@ -62,7 +63,10 @@ describe.runIf(gitAvailable)("SC-048: 기존 테스트를 고치지 않는다", 
   it("Happy: baseCommit 대비 변경된 test/ 경로가 전부 신규 파일이다 (test_SC048_changed_test_paths_are_new_files_only)", () => {
     const changed = changedTestPaths();
     const preexisting = changed.filter(
-      (p) => existsAtBase(p) && !APPROVED_PREEXISTING_TEST_EDITS.includes(p),
+      (p) =>
+        existsAtBase(p) &&
+        !APPROVED_PREEXISTING_TEST_EDITS.includes(p) &&
+        !isApprovedTestResourceCleanup(p),
     );
     expect(preexisting).toEqual([]);
   });

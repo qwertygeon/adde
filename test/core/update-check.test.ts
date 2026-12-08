@@ -1,17 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
+import { openTestDirectory } from "../helpers/owned-test-directory.js";
 import { checkForUpdate, compareSemver } from "../../src/core/update-check.js";
 
 let tmpBase: string;
 
-beforeEach(() => {
-  tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "adde-upd-"));
-});
-
-afterEach(() => {
-  fs.rmSync(tmpBase, { recursive: true, force: true });
+beforeEach(({ onTestFinished }) => {
+  tmpBase = openTestDirectory(onTestFinished);
 });
 
 /** version 을 반환하는 가짜 npm 레지스트리 fetch. */

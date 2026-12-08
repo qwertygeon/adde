@@ -1,25 +1,17 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
-import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { setupOwnedDaemonTest } from "../helpers/owned-test-resources.js";
 import { waitFor } from "../helpers/wait.js";
 
 // PROC-R18 — SC-006(재기동 자동 재개)·SC-039(상주 엔진 상한)을 dist/cli/adde.js 실 OS 프로세스
 // spawn 으로 관통 검증한다(선례: boot-report-spawn.test.ts). dist 미존재 시 스킵.
-//
-// ASSUMPTION(테스트 작성자 — Development 동기화 필요): 실 프로세스 daemon spawn 이 실제
-// claude-agent-acp 를 spawn 하지 않도록(infra.md §4 [MUST NOT] 실 엔진 프로세스 무접촉), acpDriver
-// 의 바이너리 해석이 `ADDE_ACP_BIN` env override 를 최우선으로 소비한다고 가정한다(현행
-// `resolveAdapterBin()` 에는 아직 이 훅이 없음 — v2 acpDriver 이식 시(T009) 테스트 전용 오버라이드로
-// 추가되어야 한다). 불일치 시 Development 가 runs/pipeline-log 에 실제 메커니즘을 명시하고 본 파일을
-// 동기화한다(PPG-1 2차 방어).
+// ACP 드라이버는 ADDE_ACP_BIN으로 지정한 사례별 가짜 엔진을 실행한다.
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const distEntry = path.join(repoRoot, "dist", "cli", "adde.js");
 const distAvailable = fs.existsSync(distEntry);
-const FIXTURE = fileURLToPath(new URL("../fixtures/fake-acp-agent.mjs", import.meta.url));
 
 if (!distAvailable) {
   process.stderr.write(
@@ -29,16 +21,10 @@ if (!distAvailable) {
 
 let tmpBase: string;
 let vaultRoot: string;
+let spawnDaemon: ReturnType<typeof setupOwnedDaemonTest>["spawnDaemon"];
 
-beforeEach(() => {
-  tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "adde-resume-spawn-"));
-  vaultRoot = fs.mkdtempSync(path.join(os.tmpdir(), "adde-resume-spawn-vault-"));
-  fs.chmodSync(FIXTURE, 0o755);
-});
-
-afterEach(() => {
-  fs.rmSync(tmpBase, { recursive: true, force: true });
-  fs.rmSync(vaultRoot, { recursive: true, force: true });
+beforeEach(({ onTestFinished }) => {
+  ({ base: tmpBase, vaultRoot, spawnDaemon } = setupOwnedDaemonTest(onTestFinished, distEntry));
 });
 
 function writeProject(
@@ -72,13 +58,6 @@ function writeProject(
   }
 }
 
-function spawnDaemon(proj: string, extraEnv: Record<string, string> = {}) {
-  return spawn(process.execPath, [distEntry, "__daemon", proj], {
-    env: { ...process.env, ADDE_HOME: tmpBase, ADDE_ACP_BIN: FIXTURE, ...extraEnv },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-}
-
 function readSession(proj: string, sid: string): { status: string } {
   const p = path.join(tmpBase, "projects", proj, "sessions.d", `${sid}.json`);
   return JSON.parse(fs.readFileSync(p, "utf8"));
@@ -108,24 +87,20 @@ describe.skipIf(!distAvailable)("PROC-R18 실 프로세스 spawn — 재기동 �
       { sid: "sess-known-b", engineRef: "known-b", status: "active" },
     ]);
     const loadLog = path.join(tmpBase, "session-load-happy.jsonl");
-    const child = spawnDaemon(proj, { FAKE_ACP_SESSION_LOAD_LOG: loadLog });
-    try {
-      await waitFor(
-        () => {
-          const ids = loadedSessionIds(loadLog);
-          return ids.has("known-a") && ids.has("known-b");
-        },
-        { timeoutMs: 10_000 },
-      );
-      const ids = loadedSessionIds(loadLog);
-      expect(ids.has("known-a")).toBe(true);
-      expect(ids.has("known-b")).toBe(true);
-      // 재개 관통이 확인된 뒤에도 영속 상태가 계약대로 active 로 유지되는지 2차 corroboration.
-      expect(readSession(proj, "sess-known-a").status).toBe("active");
-      expect(readSession(proj, "sess-known-b").status).toBe("active");
-    } finally {
-      child.kill("SIGTERM");
-    }
+    spawnDaemon(proj, loadLog);
+    await waitFor(
+      () => {
+        const ids = loadedSessionIds(loadLog);
+        return ids.has("known-a") && ids.has("known-b");
+      },
+      { timeoutMs: 10_000 },
+    );
+    const ids = loadedSessionIds(loadLog);
+    expect(ids.has("known-a")).toBe(true);
+    expect(ids.has("known-b")).toBe(true);
+    // 재개 관통이 확인된 뒤에도 영속 상태가 계약대로 active 로 유지되는지 2차 corroboration.
+    expect(readSession(proj, "sess-known-a").status).toBe("active");
+    expect(readSession(proj, "sess-known-b").status).toBe("active");
   }, 20000);
 
   it("SC-006 Error: auto_resume=off 이면 재개가 수행되지 않는다(조용한 실패가 아니라 미수행으로 안내)", async () => {
@@ -142,19 +117,15 @@ describe.skipIf(!distAvailable)("PROC-R18 실 프로세스 spawn — 재기동 �
       `v=1\nvault=${vaultRoot}\nengine=acp\nauto_resume=false\n`,
     );
     const loadLog = path.join(tmpBase, "session-load-error.jsonl");
-    const child = spawnDaemon(proj, { FAKE_ACP_SESSION_LOAD_LOG: loadLog });
-    try {
-      await new Promise((r) => setTimeout(r, 1500));
-      // auto_resume=false — 세션은 active 로 남아있던 파일 그대로거나 hibernated 로 전환되되,
-      // 엔진 프로세스가 실제로 재개(open)되지는 않는다(관측 지점: 상태가 최소한 "active" 로 착지하지 않음).
-      expect(readSession(proj, "sess-known-c").status).not.toBe("error");
-      // 판별력 witness — Happy 에서는 known-a/b 가 관측되는 동일 채널에서, 재개 비활성 시에는
-      // known-c 에 대한 session/load 가 전혀 기록되지 않아야 한다(반증 픽스처 FAIL 확인 — 이 값이
-      // 만약 참(포함)이면 Happy 의 witness 는 판별력이 없는 것이므로 이 단언이 그 반증 역할을 한다).
-      expect(loadedSessionIds(loadLog).has("known-c")).toBe(false);
-    } finally {
-      child.kill("SIGTERM");
-    }
+    spawnDaemon(proj, loadLog);
+    await new Promise((r) => setTimeout(r, 1500));
+    // auto_resume=false — 세션은 active 로 남아있던 파일 그대로거나 hibernated 로 전환되되,
+    // 엔진 프로세스가 실제로 재개(open)되지는 않는다(관측 지점: 상태가 최소한 "active" 로 착지하지 않음).
+    expect(readSession(proj, "sess-known-c").status).not.toBe("error");
+    // 판별력 witness — Happy 에서는 known-a/b 가 관측되는 동일 채널에서, 재개 비활성 시에는
+    // known-c 에 대한 session/load 가 전혀 기록되지 않아야 한다(반증 픽스처 FAIL 확인 — 이 값이
+    // 만약 참(포함)이면 Happy 의 witness 는 판별력이 없는 것이므로 이 단언이 그 반증 역할을 한다).
+    expect(loadedSessionIds(loadLog).has("known-c")).toBe(false);
   }, 20000);
 
   it("SC-039 Happy: 상한 3·세션 10개에서 어느 시점에도 상주 엔진 수가 3을 넘지 않는다", async () => {
@@ -170,23 +141,17 @@ describe.skipIf(!distAvailable)("PROC-R18 실 프로세스 spawn — 재기동 �
       path.join(projDir, "project.conf"),
       `v=1\nvault=${vaultRoot}\nengine=acp\nmax_active_engines=3\n`,
     );
-    const child = spawnDaemon(proj);
-    try {
-      await new Promise((r) => setTimeout(r, 3000));
-      const enginesJsonPath = path.join(projDir, "runtime", "engines.json");
-      if (fs.existsSync(enginesJsonPath)) {
-        const snapshot = JSON.parse(fs.readFileSync(enginesJsonPath, "utf8")) as Record<
-          string,
-          unknown
-        >;
-        expect(Object.keys(snapshot).length).toBeLessThanOrEqual(3);
-      }
-      const activeCount = sessions.filter(
-        (s) => readSession(proj, s.sid).status === "active",
-      ).length;
-      expect(activeCount).toBeLessThanOrEqual(3);
-    } finally {
-      child.kill("SIGTERM");
+    spawnDaemon(proj);
+    await new Promise((r) => setTimeout(r, 3000));
+    const enginesJsonPath = path.join(projDir, "runtime", "engines.json");
+    if (fs.existsSync(enginesJsonPath)) {
+      const snapshot = JSON.parse(fs.readFileSync(enginesJsonPath, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      expect(Object.keys(snapshot).length).toBeLessThanOrEqual(3);
     }
+    const activeCount = sessions.filter((s) => readSession(proj, s.sid).status === "active").length;
+    expect(activeCount).toBeLessThanOrEqual(3);
   }, 20000);
 });

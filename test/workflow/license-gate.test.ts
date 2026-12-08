@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { openTestDirectory } from "../helpers/owned-test-directory.js";
 
 // 001-phase0-baseline-storage-spike — 라이선스 게이트 단위 검증(T032).
 // design.md §인터페이스 계약의 evaluateLicensePolicy() 확정 시그니처를 픽스처로만 판정한다
@@ -292,17 +292,18 @@ describe("SC-011: 통과 시 귀속 인벤토리가 산출된다", () => {
     );
   });
 
-  it("Edge: writeAttributionInventory 는 mkdtemp 출력 경로에 원자적으로 파일을 쓴다", async () => {
+  it("Edge: writeAttributionInventory 는 mkdtemp 출력 경로에 원자적으로 파일을 쓴다", async ({
+    onTestFinished,
+  }) => {
     const { evaluateLicensePolicy, writeAttributionInventory } = await importGate();
     const packages = [pkg({ name: "clean-pkg", version: "1.0.0", declaredLicense: "MIT" })];
     const result = evaluateLicensePolicy(packages, basePolicy, emptyNativeInventory);
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "adde-license-gate-"));
+    const tmpDir = openTestDirectory(onTestFinished);
     const outPath = path.join(tmpDir, "attribution-inventory.json");
     const written = writeAttributionInventory(result.attribution, outPath);
     expect(written).toBe(outPath);
     const parsed = JSON.parse(fs.readFileSync(outPath, "utf8")) as { entries: unknown[] };
     expect(parsed.entries.length).toBe(result.attribution.length);
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it("Error: 실패가 있는 평가는 attribution 이 비어 있거나 그 값을 인벤토리로 쓰지 않아야 한다", async () => {

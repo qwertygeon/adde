@@ -1,22 +1,18 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
+import { openTestDirectory } from "../helpers/owned-test-directory.js";
 import { findExecutableInPath, setupAliases } from "../../src/cli/alias.js";
 import type { AliasDeps } from "../../src/cli/alias.js";
 
 let tmp: string;
 let addeTarget: string;
 
-beforeEach(() => {
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), "adde-alias-"));
+beforeEach(({ onTestFinished }) => {
+  tmp = openTestDirectory(onTestFinished);
   addeTarget = path.join(tmp, "adde");
   fs.writeFileSync(addeTarget, "#!/usr/bin/env node\n");
   fs.chmodSync(addeTarget, 0o755);
-});
-
-afterEach(() => {
-  fs.rmSync(tmp, { recursive: true, force: true });
 });
 
 function deps(commandExists: (n: string) => Promise<boolean>): AliasDeps {

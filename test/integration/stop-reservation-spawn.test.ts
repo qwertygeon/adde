@@ -1,9 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
-import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { setupOwnedDaemonTest } from "../helpers/owned-test-resources.js";
 import { waitFor } from "../helpers/wait.js";
 
 // PROC-R18 — SC-013(중지 예약의 재기동 승계)를 dist/cli/adde.js 실 OS 프로세스 spawn 으로
@@ -17,7 +16,6 @@ import { waitFor } from "../helpers/wait.js";
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const distEntry = path.join(repoRoot, "dist", "cli", "adde.js");
 const distAvailable = fs.existsSync(distEntry);
-const FIXTURE = fileURLToPath(new URL("../fixtures/fake-acp-agent.mjs", import.meta.url));
 
 if (!distAvailable) {
   process.stderr.write(
@@ -27,16 +25,10 @@ if (!distAvailable) {
 
 let tmpBase: string;
 let vaultRoot: string;
+let spawnDaemon: ReturnType<typeof setupOwnedDaemonTest>["spawnDaemon"];
 
-beforeEach(() => {
-  tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "adde-stopres-spawn-"));
-  vaultRoot = fs.mkdtempSync(path.join(os.tmpdir(), "adde-stopres-spawn-vault-"));
-  fs.chmodSync(FIXTURE, 0o755);
-});
-
-afterEach(() => {
-  fs.rmSync(tmpBase, { recursive: true, force: true });
-  fs.rmSync(vaultRoot, { recursive: true, force: true });
+beforeEach(({ onTestFinished }) => {
+  ({ base: tmpBase, vaultRoot, spawnDaemon } = setupOwnedDaemonTest(onTestFinished, distEntry));
 });
 
 function writeProject(
@@ -87,13 +79,6 @@ function writeProject(
   }
 }
 
-function spawnDaemon(proj: string, extraEnv: Record<string, string> = {}) {
-  return spawn(process.execPath, [distEntry, "__daemon", proj], {
-    env: { ...process.env, ADDE_HOME: tmpBase, ADDE_ACP_BIN: FIXTURE, ...extraEnv },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-}
-
 function readSession(proj: string, sid: string): { status: string; notices?: unknown[] } {
   const p = path.join(tmpBase, "projects", proj, "sessions.d", `${sid}.json`);
   return JSON.parse(fs.readFileSync(p, "utf8"));
@@ -112,15 +97,11 @@ describe.skipIf(!distAvailable)(
           stopPending: { requestedAt: new Date().toISOString(), reason: "user", source: "cli" },
         },
       ]);
-      const child = spawnDaemon(proj);
-      try {
-        await waitFor(() => readSession(proj, "sess-pending-a").status === "stopped", {
-          timeoutMs: 10_000,
-        });
-        expect(readSession(proj, "sess-pending-a").status).toBe("stopped");
-      } finally {
-        child.kill("SIGTERM");
-      }
+      spawnDaemon(proj);
+      await waitFor(() => readSession(proj, "sess-pending-a").status === "stopped", {
+        timeoutMs: 10_000,
+      });
+      expect(readSession(proj, "sess-pending-a").status).toBe("stopped");
     }, 20000);
 
     it("Edge: 잔여 큐가 있는 예약 세션은 소진 후 중지된다(재기동 시 admit 없이 arm)", async () => {
@@ -157,15 +138,11 @@ describe.skipIf(!distAvailable)(
           text: "잔여 지시",
         }),
       );
-      const child = spawnDaemon(proj);
-      try {
-        await waitFor(() => readSession(proj, "sess-pending-b").status === "stopped", {
-          timeoutMs: 15_000,
-        });
-        expect(readSession(proj, "sess-pending-b").status).toBe("stopped");
-      } finally {
-        child.kill("SIGTERM");
-      }
+      spawnDaemon(proj);
+      await waitFor(() => readSession(proj, "sess-pending-b").status === "stopped", {
+        timeoutMs: 15_000,
+      });
+      expect(readSession(proj, "sess-pending-b").status).toBe("stopped");
     }, 25000);
 
     it("Error: 레코드 파싱 실패로 예약이 소실돼도 데몬은 살아남고 다른 세션은 정상 처리된다", async () => {
@@ -175,16 +152,12 @@ describe.skipIf(!distAvailable)(
         { sid: "sess-normal", engineRef: "known-normal", status: "active" },
       ]);
       const loadLog = path.join(tmpBase, "session-load-error-stopres.jsonl");
-      const child = spawnDaemon(proj, { FAKE_ACP_SESSION_LOAD_LOG: loadLog });
-      try {
-        await new Promise((r) => setTimeout(r, 2000));
-        // 손상 레코드는 격리(A-P002 비침해) — 파일 자체가 계속 파싱 불가 상태로 남아도 데몬은
-        // 살아있고 정상 세션은 영향받지 않는다(무표시 활성 잔존 금지는 정상 레코드 소유 세션 한정).
-        expect(() => readSession(proj, "sess-corrupt")).toThrow();
-        expect(readSession(proj, "sess-normal").status).not.toBe("error");
-      } finally {
-        child.kill("SIGTERM");
-      }
+      spawnDaemon(proj, loadLog);
+      await new Promise((r) => setTimeout(r, 2000));
+      // 손상 레코드는 격리(A-P002 비침해) — 파일 자체가 계속 파싱 불가 상태로 남아도 데몬은
+      // 살아있고 정상 세션은 영향받지 않는다(무표시 활성 잔존 금지는 정상 레코드 소유 세션 한정).
+      expect(() => readSession(proj, "sess-corrupt")).toThrow();
+      expect(readSession(proj, "sess-normal").status).not.toBe("error");
     }, 20000);
 
     // "stop-reservation-lost" 안내(design.md §3 — "레코드 파싱 실패로 예약이 소실된 경우에만

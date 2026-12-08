@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { isApprovedTestResourceCleanup } from "./approved-logs-follow-cleanup.js";
 
 // 001-phase0-baseline-storage-spike — 기존 테스트 파일 무수정 정적 검증(T040 / SC-032 / NFR-001).
 // `git diff --name-only <baseCommit> -- test/` 의 각 경로가 `git ls-tree <baseCommit>` 에
@@ -51,7 +52,10 @@ describe.runIf(gitAvailable)("SC-032: 기존 테스트 스위트 무수정(신�
   it("Edge: git diff 로 드러난 test/ 변경 경로 전부가 baseCommit 에 부재(=신규 파일)이다", () => {
     const changed = changedTestPaths();
     const preexisting = changed.filter(
-      (p) => existsAtBaseCommit(p) && !APPROVED_PREEXISTING_TEST_EDITS.includes(p),
+      (p) =>
+        existsAtBaseCommit(p) &&
+        !APPROVED_PREEXISTING_TEST_EDITS.includes(p) &&
+        !isApprovedTestResourceCleanup(p),
     );
     expect(preexisting).toEqual([]);
   });

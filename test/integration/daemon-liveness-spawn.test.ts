@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
+import { once } from "node:events";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { setupOwnedDaemonTest } from "../helpers/owned-test-resources.js";
 import { writeMinimalProjectConf } from "../helpers/v2-fixtures.js";
 import { waitFor } from "../helpers/wait.js";
 
@@ -28,14 +29,12 @@ if (!distAvailable) {
   );
 }
 
+let owned: ReturnType<typeof setupOwnedDaemonTest>;
 let tmpBase: string;
 
-beforeEach(() => {
-  tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "adde-liveness-spawn-"));
-});
-
-afterEach(() => {
-  fs.rmSync(tmpBase, { recursive: true, force: true });
+beforeEach(({ onTestFinished }) => {
+  owned = setupOwnedDaemonTest(onTestFinished, distEntry, { clearInheritedHeartbeat: true });
+  tmpBase = owned.base;
 });
 
 function runtimeJsonPath(proj: string): string {
@@ -47,19 +46,18 @@ function daemonBootsJsonPath(proj: string): string {
 }
 
 function setupProject(proj: string): void {
-  const vaultDir = path.join(tmpBase, `vault-${proj}`);
+  const vaultDir = path.join(owned.vaultRoot, `vault-${proj}`);
   writeMinimalProjectConf(tmpBase, proj, { vault: vaultDir });
 }
 
-function spawnCli(args: string[], extraEnv: Record<string, string> = {}): SpawnedChild {
-  return spawn(process.execPath, [distEntry, ...args], {
-    env: { ...process.env, ADDE_HOME: tmpBase, ...extraEnv },
-    stdio: ["ignore", "pipe", "pipe"],
+function spawnDaemon(
+  proj: string,
+  heartbeat?: { ADDE_HEARTBEAT_INTERVAL_MS: "200" },
+): SpawnedChild {
+  return owned.spawnDaemon(proj, undefined, (args, options) => {
+    if (heartbeat) options.env.ADDE_HEARTBEAT_INTERVAL_MS = heartbeat.ADDE_HEARTBEAT_INTERVAL_MS;
+    return spawn(process.execPath, args, options);
   });
-}
-
-function spawnDaemon(proj: string, extraEnv: Record<string, string> = {}): SpawnedChild {
-  return spawnCli(["__daemon", proj], extraEnv);
 }
 
 interface Collected {
@@ -69,19 +67,22 @@ interface Collected {
   stderr: string;
 }
 
-async function waitExitFull(child: SpawnedChild): Promise<Collected> {
+async function waitExitFull(
+  child: SpawnedChild,
+  event: "exit" | "close" = "exit",
+): Promise<Collected> {
   let stdout = "";
   let stderr = "";
-  child.stdout?.on("data", (d: Buffer) => (stdout += d.toString()));
-  child.stderr?.on("data", (d: Buffer) => (stderr += d.toString()));
-  return new Promise((resolve) => {
-    child.once("exit", (code, signal) => resolve({ code, signal, stdout, stderr }));
-  });
+  child.stdout?.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
+  child.stderr?.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
+  if (event === "close" || (child.exitCode === null && child.signalCode === null)) {
+    await once(child, event);
+  }
+  return { code: child.exitCode, signal: child.signalCode, stdout, stderr };
 }
 
 async function runStatusText(proj: string): Promise<Collected> {
-  const child = spawnCli(["status", proj]);
-  return waitExitFull(child);
+  return waitExitFull(owned.spawnStatus(proj, "text"), "close");
 }
 
 describe.skipIf(!distAvailable)("실 프로세스 spawn — SC-001: 기동 후 라이브니스 기록", () => {

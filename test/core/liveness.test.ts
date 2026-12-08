@@ -1,8 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { makeManualScheduler } from "../helpers/manual-scheduler.js";
+import { openTestDirectory } from "../helpers/owned-test-directory.js";
 
 // SC-005(FR-005)·SC-017(NFR-001)·SC-002 Error(FR-002) 단위 검증 — core/liveness.ts(신규)와
 // core/runtime-state.ts(판독 계약 확장)를 대상으로 한다. PPG-1 병렬 중 두 모듈 모두 아직 착지
@@ -43,21 +44,33 @@ describe("SC-005: 라이브니스 기록·갱신 실패가 상주를 중단시�
   it("Edge: 쓰기 불가 권한 경로(실 FS)에서도 예외가 전파되지 않는다", async () => {
     const { startLiveness } = await loadLiveness();
     const { projectPaths } = await loadPaths();
-    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "adde-liveness-sc005-edge-"));
+    let projectFd: number | null = null;
+    const tmpBase = openTestDirectory((remove) =>
+      onTestFinished((finished) => {
+        if (projectFd !== null) {
+          try {
+            fs.fchmodSync(projectFd, 0o700);
+          } finally {
+            fs.closeSync(projectFd);
+          }
+        }
+        return remove(finished);
+      }),
+    );
     const proj = "p1";
     const pp = projectPaths(tmpBase, proj);
-    fs.mkdirSync(pp.root, { recursive: true });
-    fs.chmodSync(pp.root, 0o500); // 쓰기 불가 — runtimeDir 생성이 EACCES 로 실패한다.
+    fs.mkdirSync(pp.root, { recursive: true, mode: 0o700 });
+    // 권한 복구도 이 사례가 연 디렉터리에 적용한다.
+    projectFd = fs.openSync(
+      pp.root,
+      fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW,
+    );
+    fs.fchmodSync(projectFd, 0o500); // 쓰기 불가 — runtimeDir 생성이 EACCES 로 실패한다.
     const warn = vi.fn();
     const scheduler = makeManualScheduler();
-    try {
-      const handle = await startLiveness({ proj, paths: pp, warn, scheduler });
-      expect(handle).toBeDefined();
-      expect(warn).toHaveBeenCalledTimes(1);
-    } finally {
-      fs.chmodSync(pp.root, 0o700);
-      fs.rmSync(tmpBase, { recursive: true, force: true });
-    }
+    const handle = await startLiveness({ proj, paths: pp, warn, scheduler });
+    expect(handle).toBeDefined();
+    expect(warn).toHaveBeenCalledTimes(1);
   });
 
   it("Error: 기록·갱신·제거 3종 실패 모두 경고로 표면화되고 무음 흡수가 0건이다", async () => {
@@ -133,6 +146,7 @@ describe("SC-002 (Error): 갱신 실패가 반복돼도 타이머가 죽지 않�
       warn,
       write: () => Promise.resolve(),
       touch: () => Promise.reject(new Error("touch-always-fails")),
+      remove: () => Promise.resolve(),
       scheduler,
     });
     expect(warn).toHaveBeenCalledTimes(0); // write 성공 — 아직 경고 없음
@@ -167,37 +181,29 @@ describe("GAP-009: 판독 스키마가 정수·양수만 pid 로 통과시킨다
   ])("Error: pid 가 %s 인 기록은 판정 불가(unreadable/schema)로 접힌다", async (_label, pid) => {
     const { readRuntime } = await loadRuntimeState();
     const { projectPaths } = await loadPaths();
-    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "adde-runtime-gap009-"));
-    try {
-      const proj = "p1";
-      await writeRuntimeJson(
-        tmpBase,
-        proj,
-        JSON.stringify({ v: 1, pid, startedAt: new Date().toISOString() }),
-      );
-      const read = await readRuntime(projectPaths(tmpBase, proj));
-      expect(read.kind).toBe("unreadable");
-      if (read.kind === "unreadable") expect(read.reason).toBe("schema");
-    } finally {
-      fs.rmSync(tmpBase, { recursive: true, force: true });
-    }
+    const tmpBase = openTestDirectory(onTestFinished);
+    const proj = "p1";
+    await writeRuntimeJson(
+      tmpBase,
+      proj,
+      JSON.stringify({ v: 1, pid, startedAt: new Date().toISOString() }),
+    );
+    const read = await readRuntime(projectPaths(tmpBase, proj));
+    expect(read.kind).toBe("unreadable");
+    if (read.kind === "unreadable") expect(read.reason).toBe("schema");
   });
 
   it("Happy: pid 가 유효한 양의 정수(현재 프로세스 pid)면 판독이 ok 로 성립한다", async () => {
     const { readRuntime } = await loadRuntimeState();
     const { projectPaths } = await loadPaths();
-    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "adde-runtime-gap009-happy-"));
-    try {
-      const proj = "p1";
-      await writeRuntimeJson(
-        tmpBase,
-        proj,
-        JSON.stringify({ v: 1, pid: process.pid, startedAt: new Date().toISOString() }),
-      );
-      const read = await readRuntime(projectPaths(tmpBase, proj));
-      expect(read.kind).toBe("ok");
-    } finally {
-      fs.rmSync(tmpBase, { recursive: true, force: true });
-    }
+    const tmpBase = openTestDirectory(onTestFinished);
+    const proj = "p1";
+    await writeRuntimeJson(
+      tmpBase,
+      proj,
+      JSON.stringify({ v: 1, pid: process.pid, startedAt: new Date().toISOString() }),
+    );
+    const read = await readRuntime(projectPaths(tmpBase, proj));
+    expect(read.kind).toBe("ok");
   });
 });

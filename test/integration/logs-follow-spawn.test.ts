@@ -1,11 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
-import { spawn } from "node:child_process";
 import type { ChildProcessByStdio } from "node:child_process";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { OwnedTestResources } from "../helpers/owned-test-resources.js";
 import { writeMinimalProjectConf } from "../helpers/v2-fixtures.js";
 import { waitFor } from "../helpers/wait.js";
 
@@ -29,25 +28,20 @@ if (!distAvailable) {
 
 let tmpBase: string;
 let vaultRoot: string;
+type LogsFollowChild = ChildProcessByStdio<null, Readable, Readable>;
+let spawnLogsFollow: (proj: string, sid: string) => LogsFollowChild;
 
 beforeEach(() => {
-  tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "adde-logs-follow-spawn-"));
-  vaultRoot = fs.mkdtempSync(path.join(os.tmpdir(), "adde-logs-follow-spawn-vault-"));
+  const resources = new OwnedTestResources();
+  tmpBase = resources.base;
+  vaultRoot = resources.vaultRoot;
+  spawnLogsFollow = (proj, sid) => resources.spawnNode([distEntry, "logs", proj, sid, "-f"]);
+  return async () => {
+    await resources.cleanup();
+    expect(fs.existsSync(resources.base)).toBe(false);
+    expect(fs.existsSync(resources.vaultRoot)).toBe(false);
+  };
 });
-
-afterEach(() => {
-  fs.rmSync(tmpBase, { recursive: true, force: true });
-  fs.rmSync(vaultRoot, { recursive: true, force: true });
-});
-
-type LogsFollowChild = ChildProcessByStdio<null, Readable, Readable>;
-
-function spawnLogsFollow(proj: string, sid: string): LogsFollowChild {
-  return spawn(process.execPath, [distEntry, "logs", proj, sid, "-f"], {
-    env: { ...process.env, ADDE_HOME: tmpBase },
-    stdio: ["ignore", "pipe", "pipe"],
-  }) as LogsFollowChild;
-}
 
 /** child 의 stdout 누적 버퍼 + exit 여부·코드·시그널을 함께 추적하는 헬퍼. */
 function trackChild(child: LogsFollowChild): {

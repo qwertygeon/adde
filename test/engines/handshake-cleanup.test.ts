@@ -5,32 +5,20 @@
  * 나가지 않으면 재개 실패 1회마다 엔진 프로세스가 하나씩 누적된다. `rejects.toThrow()` 단언은
  * 이 누수를 통과시키므로 실제 pid 의 생존을 직접 관측한다.
  */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
-import { fileURLToPath } from "node:url";
+import { ownAcpDriverTest } from "../helpers/owned-acp-driver.js";
 
-const FIXTURE = fileURLToPath(new URL("../fixtures/fake-acp-agent.mjs", import.meta.url));
+let fixture: ReturnType<typeof ownAcpDriverTest>;
 let tmpBase: string;
 let loadLog: string;
-const origBin = process.env["ADDE_ACP_BIN"];
-const origLog = process.env["FAKE_ACP_SESSION_LOAD_LOG"];
 
-beforeEach(() => {
-  fs.chmodSync(FIXTURE, 0o755);
-  tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "adde-acp-cleanup-"));
+beforeEach(({ onTestFinished }) => {
+  fixture = ownAcpDriverTest(onTestFinished);
+  tmpBase = fixture.root;
   loadLog = path.join(tmpBase, "session-load.jsonl");
-  process.env["ADDE_ACP_BIN"] = FIXTURE;
-  process.env["FAKE_ACP_SESSION_LOAD_LOG"] = loadLog;
-});
-
-afterEach(() => {
-  fs.rmSync(tmpBase, { recursive: true, force: true });
-  if (origBin === undefined) delete process.env["ADDE_ACP_BIN"];
-  else process.env["ADDE_ACP_BIN"] = origBin;
-  if (origLog === undefined) delete process.env["FAKE_ACP_SESSION_LOAD_LOG"];
-  else process.env["FAKE_ACP_SESSION_LOAD_LOG"] = origLog;
+  fixture.env.FAKE_ACP_SESSION_LOAD_LOG = loadLog;
 });
 
 /** pid 생존 판정 — 시그널 0 은 전송하지 않고 도달 가능성만 검사한다. */
@@ -70,7 +58,7 @@ describe("재개(session/load) 실패 시 엔진 프로세스 정리", () => {
     const driver = engines.ENGINE_REGISTRY["acp"];
 
     await expect(
-      driver!.open({
+      fixture.open(driver!, {
         cwd: tmpBase,
         engineRef: "unknown-session-id",
         policy: { perm_tier: "acp" },
@@ -78,11 +66,7 @@ describe("재개(session/load) 실패 시 엔진 프로세스 정리", () => {
     ).rejects.toThrow();
 
     const pid = loadedPid(loadLog);
-    try {
-      expect(await waitUntilDead(pid)).toBe(true);
-    } finally {
-      // 단언 실패 시 이 테스트가 orphan 을 남기지 않도록 직접 회수한다.
-      if (isAlive(pid)) process.kill(pid, "SIGKILL");
-    }
+    expect(pid).toBe(fixture.childPid);
+    expect(await waitUntilDead(pid)).toBe(true);
   });
 });

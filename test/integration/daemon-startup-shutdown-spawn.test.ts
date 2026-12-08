@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { setupOwnedDaemonTest } from "../helpers/owned-test-resources.js";
 import { writeMinimalProjectConf } from "../helpers/v2-fixtures.js";
 
 type SpawnedChild = ReturnType<typeof spawn>;
@@ -27,14 +27,12 @@ if (!distAvailable) {
   );
 }
 
+let owned: ReturnType<typeof setupOwnedDaemonTest>;
 let tmpBase: string;
 
-beforeEach(() => {
-  tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "adde-startup-shutdown-spawn-"));
-});
-
-afterEach(() => {
-  fs.rmSync(tmpBase, { recursive: true, force: true });
+beforeEach(({ onTestFinished }) => {
+  owned = setupOwnedDaemonTest(onTestFinished, distEntry, { clearInheritedHeartbeat: true });
+  tmpBase = owned.base;
 });
 
 function runtimeJsonPath(proj: string): string {
@@ -42,15 +40,17 @@ function runtimeJsonPath(proj: string): string {
 }
 
 function spawnDaemon(proj: string): SpawnedChild {
-  return spawn(process.execPath, [distEntry, "__daemon", proj], {
-    env: { ...process.env, ADDE_HOME: tmpBase },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  return owned.spawnDaemon(proj, undefined, (args, options) =>
+    spawn(process.execPath, args, options),
+  );
 }
 
 async function waitExit(
   child: SpawnedChild,
 ): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return { code: child.exitCode, signal: child.signalCode };
+  }
   return new Promise((resolve) => {
     child.once("exit", (code, signal) => resolve({ code, signal }));
   });
@@ -79,7 +79,7 @@ async function observeDelayedShutdown(
   let last: ShutdownObservation | undefined;
   for (let attempt = 0; attempt < EDGE_RETRY_ATTEMPTS; attempt += 1) {
     const proj = `${projBase}-${attempt}`;
-    writeMinimalProjectConf(tmpBase, proj, { vault: path.join(tmpBase, `vault-${proj}`) });
+    writeMinimalProjectConf(tmpBase, proj, { vault: path.join(owned.vaultRoot, `vault-${proj}`) });
     const child = spawnDaemon(proj);
     await sleep(delayMs);
     child.kill("SIGTERM");
@@ -117,7 +117,7 @@ async function observeDelayedShutdownWithStaleSeed(
   let last: ShutdownObservation | undefined;
   for (let attempt = 0; attempt < EDGE_RETRY_ATTEMPTS; attempt += 1) {
     const proj = `${projBase}-${attempt}`;
-    writeMinimalProjectConf(tmpBase, proj, { vault: path.join(tmpBase, `vault-${proj}`) });
+    writeMinimalProjectConf(tmpBase, proj, { vault: path.join(owned.vaultRoot, `vault-${proj}`) });
     seedStaleRuntimeRecord(proj);
     const child = spawnDaemon(proj);
     await sleep(delayMs);
@@ -152,7 +152,7 @@ describe.skipIf(!distAvailable)("실 프로세스 spawn — SC-013: 기동 창 �
 
   it("Error: 시그널 종료로 끝나지 않는다 — exit 이벤트의 signal 값이 null(코드 종료)이다", async () => {
     const proj = "sc013-error";
-    writeMinimalProjectConf(tmpBase, proj, { vault: path.join(tmpBase, `vault-${proj}`) });
+    writeMinimalProjectConf(tmpBase, proj, { vault: path.join(owned.vaultRoot, `vault-${proj}`) });
     const child = spawnDaemon(proj);
     await sleep(50);
     child.kill("SIGTERM");

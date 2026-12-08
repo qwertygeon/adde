@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import { makeTestHome } from "../helpers/owned-test-home.js";
 import {
   plistLabel,
   plistPath,
@@ -16,16 +17,14 @@ import type { LaunchctlExec, LaunchdDeps } from "../../src/core/launchd.js";
 // D-001: launchd.ts — plist 렌더·경로·load/unload·regState (A-001~A-005)
 // SC-007(KeepAlive/RunAtLoad), SC-013(시크릿 비포함), plistLabel/Path, loadDaemon/unloadDaemon, daemonRegState
 
+const home = makeTestHome();
 let tmpHome: string;
 
-beforeEach(() => {
-  tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "adde-launchd-"));
+beforeEach((ctx) => {
+  tmpHome = home.open(ctx);
 });
 
-afterEach(() => {
-  fs.rmSync(tmpHome, { recursive: true, force: true });
-  vi.restoreAllMocks();
-});
+afterEach(home.cleanup);
 
 // fake LaunchctlExec — 실 launchctl 미접촉. 호출된 argv 를 기록한다.
 function makeFakeExec(

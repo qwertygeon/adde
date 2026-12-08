@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { makeTestHome } from "../helpers/owned-test-home.js";
 import { makeSessionRecordFixture } from "../helpers/session-record-fixture.js";
 
 // 세션 경고는 지금까지 `session show` 에서만 보였다 — 사용자가 그 명령을 실행할 이유를 모르면
@@ -11,11 +11,10 @@ import { makeSessionRecordFixture } from "../helpers/session-record-fixture.js";
 const PROJ = "p1";
 let tmpHome: string;
 let vaultDir: string;
-const origHome = process.env["ADDE_HOME"];
+const home = makeTestHome({ setAddeHome: true });
 
-beforeEach(() => {
-  tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "adde-status-warn-"));
-  process.env["ADDE_HOME"] = path.join(tmpHome, "adde");
+beforeEach((ctx) => {
+  tmpHome = home.open(ctx);
   vaultDir = path.join(tmpHome, "vault");
   fs.mkdirSync(vaultDir, { recursive: true });
   const projDir = path.join(process.env["ADDE_HOME"]!, "projects", PROJ);
@@ -23,12 +22,7 @@ beforeEach(() => {
   fs.writeFileSync(path.join(projDir, "project.conf"), `v=1\nvault=${vaultDir}\n`);
 });
 
-afterEach(() => {
-  fs.rmSync(tmpHome, { recursive: true, force: true });
-  if (origHome === undefined) delete process.env["ADDE_HOME"];
-  else process.env["ADDE_HOME"] = origHome;
-  vi.restoreAllMocks();
-});
+afterEach(home.cleanup);
 
 async function writeRecord(sid: string, warnings: string[]): Promise<void> {
   const store = await import("../../src/core/session-store.js");

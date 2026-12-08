@@ -1,9 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
-import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { OwnedTestResources } from "../helpers/owned-test-resources.js";
 import { waitFor } from "../helpers/wait.js";
 
 // PROC-R18 — SC-037(안내 항목의 재기동 유지)을 dist/cli/adde.js 실 OS 프로세스 spawn 으로
@@ -22,16 +21,22 @@ if (!distAvailable) {
 
 let tmpBase: string;
 let vaultRoot: string;
+let spawnDaemon: (proj: string) => ReturnType<OwnedTestResources["spawnDaemon"]>;
 
-beforeEach(() => {
-  tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "adde-notice-spawn-"));
-  vaultRoot = fs.mkdtempSync(path.join(os.tmpdir(), "adde-notice-spawn-vault-"));
-  fs.chmodSync(FIXTURE, 0o755);
-});
+beforeEach(({ onTestFinished }) => {
+  const resources = new OwnedTestResources();
+  onTestFinished(async () => {
+    await resources.cleanup();
+    expect(fs.existsSync(resources.base)).toBe(false);
+    expect(fs.existsSync(resources.vaultRoot)).toBe(false);
+  }, 15_000);
 
-afterEach(() => {
-  fs.rmSync(tmpBase, { recursive: true, force: true });
-  fs.rmSync(vaultRoot, { recursive: true, force: true });
+  tmpBase = resources.base;
+  vaultRoot = resources.vaultRoot;
+  const fakeEngineBin = path.join(tmpBase, "fake-acp-agent.mjs");
+  fs.copyFileSync(FIXTURE, fakeEngineBin, fs.constants.COPYFILE_EXCL);
+  fs.chmodSync(fakeEngineBin, 0o700);
+  spawnDaemon = (proj) => resources.spawnDaemon([distEntry, "__daemon", proj], fakeEngineBin);
 });
 
 function writeProject(
@@ -76,13 +81,6 @@ function writeProject(
   );
 }
 
-function spawnDaemon(proj: string) {
-  return spawn(process.execPath, [distEntry, "__daemon", proj], {
-    env: { ...process.env, ADDE_HOME: tmpBase, ADDE_ACP_BIN: FIXTURE },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-}
-
 function inboxPath(proj: string, sid: string): string {
   return path.join(vaultRoot, "adde", "projects", proj, "sessions", sid, "inbox.md");
 }
@@ -101,19 +99,15 @@ describe.skipIf(!distAvailable)(
           at: new Date().toISOString(),
         },
       ]);
-      const child = spawnDaemon(proj);
-      try {
-        await waitFor(
-          () =>
-            fs.existsSync(inboxPath(proj, "sess-notice-a")) &&
-            fs
-              .readFileSync(inboxPath(proj, "sess-notice-a"), "utf8")
-              .includes("재기동에도 유지될 안내"),
-          { timeoutMs: 10_000 },
-        );
-      } finally {
-        child.kill("SIGTERM");
-      }
+      spawnDaemon(proj);
+      await waitFor(
+        () =>
+          fs.existsSync(inboxPath(proj, "sess-notice-a")) &&
+          fs
+            .readFileSync(inboxPath(proj, "sess-notice-a"), "utf8")
+            .includes("재기동에도 유지될 안내"),
+        { timeoutMs: 10_000 },
+      );
     }, 20000);
 
     it("Edge: 재기동 직후 tick 이 rendered 플래그를 세워도 안내를 소비하지 않는다(1회차 유지)", async () => {
@@ -128,27 +122,19 @@ describe.skipIf(!distAvailable)(
           rendered: true,
         },
       ]);
-      const child = spawnDaemon(proj);
-      try {
-        await waitFor(() => fs.existsSync(inboxPath(proj, "sess-notice-b")), { timeoutMs: 8_000 });
-        await new Promise((r) => setTimeout(r, 3000));
-        const content = fs.readFileSync(inboxPath(proj, "sess-notice-b"), "utf8");
-        expect(content).toContain("소비되면 안되는 안내");
-      } finally {
-        child.kill("SIGTERM");
-      }
+      spawnDaemon(proj);
+      await waitFor(() => fs.existsSync(inboxPath(proj, "sess-notice-b")), { timeoutMs: 8_000 });
+      await new Promise((r) => setTimeout(r, 3000));
+      const content = fs.readFileSync(inboxPath(proj, "sess-notice-b"), "utf8");
+      expect(content).toContain("소비되면 안되는 안내");
     }, 20000);
 
     it("Error: 레코드 손상 시 안내 유실 사실이 경고로 표면화되거나 최소한 데몬이 크래시하지 않는다", async () => {
       const proj = "noticespawn3";
       writeProject(proj, "sess-notice-c", [], true);
       const child = spawnDaemon(proj);
-      try {
-        await new Promise((r) => setTimeout(r, 2000));
-        expect(child.exitCode).toBeNull(); // 손상 레코드 1건이 데몬 전체를 죽이지 않는다(격리).
-      } finally {
-        child.kill("SIGTERM");
-      }
+      await new Promise((r) => setTimeout(r, 2000));
+      expect(child.exitCode).toBeNull(); // 손상 레코드 1건이 데몬 전체를 죽이지 않는다(격리).
     }, 15000);
   },
 );

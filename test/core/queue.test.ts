@@ -1,8 +1,8 @@
 import { makeEnvelope } from "../helpers/envelope.js";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
+import { openTestDirectory } from "../helpers/owned-test-directory.js";
 import { enqueue, claimNext, scanProcessing } from "../../src/core/queue.js";
 import { sessionPaths } from "../../src/shared/paths.js";
 
@@ -14,18 +14,13 @@ import { sessionPaths } from "../../src/shared/paths.js";
 // (013-out-state-ledger DEC-003·research §F) — 해당 describe 는 test/core/out-ledger.test.ts 로
 // 이전했다. 본 파일은 queue→processing 도메인만 다룬다(013 tasks.md D-02).
 
-let tmpBase: string;
 let paths: ReturnType<typeof sessionPaths>;
 
-beforeEach(() => {
-  tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "adde-test-"));
+beforeEach(({ onTestFinished }) => {
+  const tmpBase = openTestDirectory(onTestFinished);
   paths = sessionPaths(tmpBase, "myproj", "sess-1");
   fs.mkdirSync(paths.queueDir, { recursive: true });
   fs.mkdirSync(paths.processingDir, { recursive: true });
-});
-
-afterEach(() => {
-  fs.rmSync(tmpBase, { recursive: true, force: true });
 });
 
 describe("enqueue (SC-002 atomic rename 부분쓰기 미노출)", () => {

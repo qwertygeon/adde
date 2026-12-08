@@ -1,6 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, statSync, mkdirSync, chmodSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { beforeEach, describe, expect, it } from "vitest";
+import { statSync, mkdirSync, chmodSync } from "node:fs";
+import { openTestDirectory } from "../helpers/owned-test-directory.js";
 import { join } from "node:path";
 import { securePrivateDirs } from "../../src/shared/fs-atomic.js";
 
@@ -10,12 +10,8 @@ import { securePrivateDirs } from "../../src/shared/fs-atomic.js";
 
 let base: string;
 
-beforeEach(() => {
-  base = mkdtempSync(join(tmpdir(), "adde-fsatomic-"));
-});
-
-afterEach(() => {
-  rmSync(base, { recursive: true, force: true });
+beforeEach(({ onTestFinished }) => {
+  base = openTestDirectory(onTestFinished);
 });
 
 /** 하위 12비트 권한 추출. */

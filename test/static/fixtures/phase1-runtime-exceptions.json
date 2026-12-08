@@ -1,0 +1,37 @@
+[
+  {
+    "path": "test/helpers/owned-acp-driver.test.ts",
+    "sha256": "0b63eda970ba2b6429f6f9d39938cd7acd07a22ab2884a6817e5e38bedbf7b6b",
+    "tokens": ["childProcess"]
+  },
+  {
+    "path": "test/helpers/owned-acp-driver.ts",
+    "sha256": "2d5e589d44018c0a2ebab5f71051f2ee1c14472bc4714e427c2b55221a600a7f",
+    "tokens": ["childProcess"]
+  },
+  {
+    "path": "test/helpers/owned-engine-test.ts",
+    "sha256": "14adb8f859331b95594f8b1454ecee1d4b4f46b72126400fd9bce0cb4e77d5e1",
+    "tokens": ["childProcess", "processStart"]
+  },
+  {
+    "path": "test/helpers/owned-test-resources.ts",
+    "sha256": "f019d040a703894bcff827ceef874a7f12ea1fe6cdc8d100a536f7129f8eacef",
+    "tokens": ["childProcess", "processStart"]
+  },
+  {
+    "path": "test/helpers/run-ownership.ts",
+    "sha256": "fca856fe9c15b68fb9f9739c56251538d5b90e6d2675f6474a128ac2fbe86b03",
+    "tokens": ["delay"]
+  },
+  {
+    "path": "test/helpers/worktree-residue.ts",
+    "sha256": "79da592241afbffe930957b808aad3359977cf14f493640a8fb9012f7720878e",
+    "tokens": ["childProcess"]
+  },
+  {
+    "path": "test/integration/owned-child-cleanup.test.ts",
+    "sha256": "60c599a85e5134ac5e95c78cdea0921bcc912afb1a6d96d0d549841ec832090b",
+    "tokens": ["childProcess", "processStart"]
+  }
+]

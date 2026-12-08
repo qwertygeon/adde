@@ -53,6 +53,7 @@ export function createMarkdownSurface(ctx: SurfaceContext): Surface {
   }
 
   let pollTimer: ReturnType<typeof setInterval> | undefined;
+  let activePoll: Promise<void> | undefined;
   let decisionCb: ((reqId: string, decision: "allow" | "deny") => void) | undefined;
   let stopped = false;
 
@@ -504,17 +505,27 @@ export function createMarkdownSurface(ctx: SurfaceContext): Surface {
     }
   }
 
+  function poll(): Promise<void> {
+    activePoll ??= pollOnce().finally(() => {
+      activePoll = undefined;
+    });
+    return activePoll;
+  }
+
   return {
     async start(): Promise<void> {
       stopped = false;
-      await pollOnce();
-      pollTimer = setInterval(() => void pollOnce(), POLL_INTERVAL_MS);
+      await poll();
+      if (stopped || pollTimer) return;
+      pollTimer = setInterval(() => void poll(), POLL_INTERVAL_MS);
       pollTimer.unref?.();
     },
 
     async stop(): Promise<void> {
       stopped = true;
       if (pollTimer) clearInterval(pollTimer);
+      pollTimer = undefined;
+      await activePoll;
     },
 
     async deliver(binding: Binding, _msg: OutboundMessage): Promise<void> {

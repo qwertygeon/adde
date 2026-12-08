@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- 데몬을 종료할 때 이미 진행 중인 Markdown 노트 처리가 끝날 때까지 기다린다. 종료 직후 정리한 프로젝트 파일이 늦은 쓰기로 다시 생기던 문제를 고쳤다.
+  - Daemon shutdown now waits for the current Markdown poll to finish so a late write cannot recreate project files after shutdown.
+
 ### Changed
 
 - **BREAKING: 런타임 하한 상향 — Node.js `>=22` → `>=24.15.0`.** 신설 `src/workflow/**` 스토리지 계층이 내장 `node:sqlite` 모듈에 링크된 SQLite 라이브러리 버전을 요구 하한(`3.51.3` — WAL 리셋 결함이 수정된 최초 버전)과 대조해 기동 전 검증한다. 이 검증이 신뢰 가능하려면 Node 자체가 그 하한 이상의 SQLite 를 링크한 빌드여야 하므로 선언 하한을 상향했다(설치 자체는 이 차수에서 강제 적용되지 않으며, 워크플로 기능이 비활성 상태로는 기존 명령·데몬 경로에 영향이 없다 — `workflow.enabled` 옵트인). 기존 설치는 `nvm install 24`(또는 배포판의 Node 24 LTS 이상)로 업그레이드한다.

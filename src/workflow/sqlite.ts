@@ -7,12 +7,16 @@ import type { DatabaseSync } from "node:sqlite";
 import { SQLITE_BUSY_TIMEOUT_MS } from "./constants.js";
 
 export interface SqliteModule {
-  readonly DatabaseSync: new (path: string, options?: { timeout?: number }) => DatabaseSync;
+  readonly DatabaseSync: new (
+    path: string,
+    options?: { timeout?: number; readOnly?: boolean },
+  ) => DatabaseSync;
 }
 
 export interface OpenWorkflowDatabaseOptions {
   /** 미지정 시 SQLITE_BUSY_TIMEOUT_MS. 0 이하·비유한값은 거부(throw). */
   readonly timeoutMs?: number;
+  readonly readOnly?: boolean;
 }
 
 /** 본 차수의 유일한 연결 개설 지점. timeout 을 항상 명시 전달한다. */
@@ -27,7 +31,10 @@ export function openWorkflowDatabase(
       `openWorkflowDatabase: timeoutMs 는 유한한 양수여야 합니다(받음: ${String(timeoutMs)})`,
     );
   }
-  return new sqlite.DatabaseSync(location, { timeout: timeoutMs });
+  return new sqlite.DatabaseSync(location, {
+    timeout: timeoutMs,
+    ...(opts?.readOnly ? { readOnly: true } : {}),
+  });
 }
 
 /** 열린 연결에서 링크된 SQLite 라이브러리 버전을 읽는다. */

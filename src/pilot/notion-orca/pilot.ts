@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { ENTITY_ID_PREFIXES } from "../../workflow/domain/ids.js";
+import { newPilotId } from "./ids.js";
 import { compareExample, renderComparison, type ExampleWorkspace } from "./comparison.js";
 import {
   hasResultTarget,
@@ -51,10 +51,6 @@ interface PilotWork {
     "awaiting-plan-approval" | "confirming-start" | "running" | "publication-pending" | "published";
   attempt?: Attempt;
   result?: { report: WorkerReport; text: string };
-}
-
-function newId(kind: "work" | "task" | "attempt" | "dispatch"): string {
-  return ENTITY_ID_PREFIXES[kind] + randomUUID().replaceAll("-", "");
 }
 
 /** One process owns intake, dispatch, acceptance and publication for one registered project. */
@@ -139,7 +135,7 @@ export class NotionOrcaPilot {
       return;
     const canStart = this.project.requiresPlanApproval === false;
     const work: PilotWork = {
-      id: newId("work"),
+      id: newPilotId("work"),
       target: {
         pageId,
         blockId: page.resultBlock.id,
@@ -160,11 +156,11 @@ export class NotionOrcaPilot {
     const binding: AttemptBinding = {
       projectId: this.project.id,
       workId: work.id,
-      taskId: newId("task"),
+      taskId: newPilotId("task"),
       sessionId: `session-${randomUUID()}`,
-      attemptId: newId("attempt"),
+      attemptId: newPilotId("attempt"),
       instructionVersion: work.instruction.version,
-      dispatchKey: newId("dispatch"),
+      dispatchKey: newPilotId("dispatch"),
     };
     work.attempt = { binding };
     // Save the attempt before handing it to the worker, even if the reply never arrives.

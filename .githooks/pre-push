@@ -18,7 +18,8 @@ if ! command -v pnpm >/dev/null 2>&1; then
 fi
 
 echo "[pre-push] 게이트 실행 — pnpm run gates"
-if pnpm run gates; then
+# 로컬 푸시는 데몬을 기동하는 시험 파일을 한 번에 하나씩 실행한다.
+if VITEST_MAX_WORKERS=1 pnpm run gates; then
   echo "[pre-push] 게이트 전부 통과."
   exit 0
 fi

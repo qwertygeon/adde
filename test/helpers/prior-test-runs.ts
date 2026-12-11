@@ -19,7 +19,7 @@ export function reportPriorRuns(root: string, current: Run, supported: boolean) 
     names = fs.readdirSync(root);
   } catch (error) {
     console.warn("이전 시험 실행의 제어 목록을 조회하지 못했습니다.", error);
-    return;
+    return [];
   }
   const findings: Finding[] = [];
   for (const control of names) {
@@ -40,4 +40,5 @@ export function reportPriorRuns(root: string, current: Run, supported: boolean) 
       console.warn("이전 시험 자원 보존 " + runDiagnostic(result));
     }
   }
+  return findings;
 }

@@ -4,7 +4,12 @@ import { basename, dirname, join } from "node:path";
 import { afterEach, expect, inject, it, vi, type TestContext } from "vitest";
 import type { TestProject } from "vitest/node";
 import { identity, ownerFile, registerRunOwner } from "./prior-test-runs.js";
-import setup, { openFixturePair, openRunCaseSync, type Run } from "./run-ownership.js";
+import {
+  initializeRunOwnership,
+  openFixturePair,
+  openRunCaseSync,
+  type Run,
+} from "./run-ownership.js";
 import { applyReleasedSteps, type ReclaimIO } from "./reclaim-released-runs.js";
 
 function id(path: string) {
@@ -56,11 +61,11 @@ function realm(ctx: TestContext) {
   }
   function scan(project = lab) {
     const start = logs.length;
-    const finish = setup({
+    const fixture = initializeRunOwnership({
       config: { root: project },
       provide: () => {},
     } as unknown as TestProject);
-    finish();
+    fixture.teardown();
     return logs.slice(start);
   }
   return { lab, tmp, owner, scan, diagnostics };

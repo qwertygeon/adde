@@ -11,6 +11,7 @@ import {
   registerRunOwner,
   reportPriorRuns,
 } from "./prior-test-runs.js";
+import { recoverPriorTestDaemons } from "./prior-test-daemons.js";
 import { waitFor } from "./wait.js";
 import { observeWorktree } from "./worktree-residue.js";
 
@@ -145,6 +146,7 @@ function createRunCase(run: ActiveRun) {
 
   return {
     root,
+    descriptor: run,
     createBaseAndVault() {
       checkOwner();
       check(allocated);
@@ -187,9 +189,9 @@ function createRunCase(run: ActiveRun) {
   };
 }
 
-export type RunCase = ReturnType<typeof createRunCase>;
+export type RunCase = Omit<ReturnType<typeof createRunCase>, "descriptor"> & { descriptor?: Run };
 
-export async function openRunCase(descriptor: Run) {
+export async function openRunCase(descriptor: Run): Promise<RunCase> {
   return createRunCase(await ensureRoot(descriptor));
 }
 
@@ -209,7 +211,7 @@ function ensureRootSync(run: Run) {
   return joinRoot(run);
 }
 
-export function openRunCaseSync(descriptor: Run | undefined) {
+export function openRunCaseSync(descriptor: Run | undefined): RunCase {
   if (!descriptor) throw new Error("임시 폴더를 만들 시험 실행이 등록되지 않았습니다.");
   return createRunCase(ensureRootSync(descriptor));
 }
@@ -311,7 +313,7 @@ function inspect(descriptor: Run, owner: ReturnType<typeof registerRunOwner>) {
   fs.rmdirSync(run.control.path);
 }
 
-export default function setup(project: TestProject) {
+function setup(project: TestProject) {
   const projectRoot = fs.realpathSync.native(project.config.root);
   const finish = observeWorktree(projectRoot);
   const control = directory(fs.mkdtempSync(join(projectRoot, ".adde-test-run-")));
@@ -323,10 +325,10 @@ export default function setup(project: TestProject) {
   let owner: ReturnType<typeof registerRunOwner> | undefined;
   try {
     owner = registerRunOwner(run);
-    reportPriorRuns(projectRoot, run, owner.supported);
+    const findings = reportPriorRuns(projectRoot, run, owner.supported);
     project.provide("addeOwnedRun", run);
     const registered = owner;
-    return () =>
+    const teardown = () =>
       finish(() => {
         try {
           inspect(run, registered);
@@ -334,6 +336,7 @@ export default function setup(project: TestProject) {
           registered.close();
         }
       });
+    return { projectRoot, run, findings, teardown };
   } catch (error) {
     const errors = [error];
     try {
@@ -351,4 +354,12 @@ export default function setup(project: TestProject) {
       });
     throw error;
   }
+}
+
+export { setup as initializeRunOwnership };
+
+export default async function setupVitest(project: TestProject) {
+  const { projectRoot, run, findings, teardown } = setup(project);
+  await recoverPriorTestDaemons(projectRoot, run, findings);
+  return teardown;
 }

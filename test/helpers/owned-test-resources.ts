@@ -11,6 +11,7 @@ import { closeChild, withTimeout } from "../../src/engines/acp/lifecycle.js";
 import { errCode } from "../../src/shared/errors.js";
 import { waitFor } from "./wait.js";
 import { openRunCaseSync, type RunCase } from "./run-ownership.js";
+import { registerTestDaemon } from "./prior-test-daemons.js";
 
 const TERM_GRACE_MS = 1_000;
 // 데몬이 가짜 엔진에 주는 종료 유예 5초와 그 뒤의 정리 시간을 포함한다.
@@ -28,6 +29,7 @@ interface OwnedChild {
   closed: Promise<void>;
   needsStop: boolean;
   group?: { pid: number | undefined };
+  closeRecovery?: () => void;
 }
 
 function observeChildClose(
@@ -211,17 +213,31 @@ export class OwnedTestResources {
       }
     }
     const bind = this.runCase.reserve(fakeEngineBin === undefined ? "node" : "daemon-group");
-    const child = launch(args, {
-      env,
-      detached: fakeEngineBin !== undefined,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const recovery =
+      fakeEngineBin !== undefined && launch === startNode
+        ? registerTestDaemon(args, this.base, fakeEngineBin, this.runCase.descriptor)
+        : undefined;
+    let child: ReturnType<typeof startNode>;
+    try {
+      child = launch(recovery?.args ?? args, {
+        env: recovery ? { ...env, ...recovery.env } : env,
+        detached: fakeEngineBin !== undefined,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      recovery?.close();
+      throw error;
+    }
     const state: OwnedChild = {
       needsStop: true,
+      ...(recovery && { closeRecovery: recovery.close }),
       ...(fakeEngineBin !== undefined && { group: { pid: child.pid } }),
       closed: observeChildClose(
         child,
-        (error) => this.childErrors.push(error),
+        (error) => {
+          if (child.pid === undefined) recovery?.close();
+          this.childErrors.push(error);
+        },
         () => {
           state.needsStop = false;
           // 데몬이 먼저 닫힌 경우에도 엔진이 속한 그룹의 소유 근거를 보존한다.
@@ -257,6 +273,7 @@ export class OwnedTestResources {
           );
           if (groupId !== undefined) {
             await waitForGroupExit(groupId);
+            state.closeRecovery?.();
             this.children.delete(child);
           }
         }),

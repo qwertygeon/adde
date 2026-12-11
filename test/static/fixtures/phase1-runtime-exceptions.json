@@ -16,12 +16,12 @@
   },
   {
     "path": "test/helpers/owned-test-resources.ts",
-    "sha256": "f019d040a703894bcff827ceef874a7f12ea1fe6cdc8d100a536f7129f8eacef",
+    "sha256": "166ca2e47836c9bbf302831c64ce2076621b9f996af742b34ae67d98b04c483c",
     "tokens": ["childProcess", "processStart"]
   },
   {
     "path": "test/helpers/run-ownership.ts",
-    "sha256": "a1c67dad2913aed5f72a9880e81dc3eb4c1ac0b9dd5d5a1470c97460b96fe9b6",
+    "sha256": "a6b31db81278d5ef1bf215b60494c65e8da9efab601b192df5a87e8c5b3895aa",
     "tokens": ["delay"]
   },
   {

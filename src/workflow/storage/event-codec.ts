@@ -12,16 +12,26 @@ import {
   type EntityIdKind,
   type ProjectId,
   type Result,
+  type WorkflowEventEnvelope,
   type WorkSource,
 } from "../domain/index.js";
+import {
+  boundedEventJson,
+  type BoundedEventJsonError,
+  type EventLineLimits,
+} from "./bounded-event-json.js";
 
-export type StoredWorkflowEvent = Extract<
-  DomainEvent,
-  { type: "work_created" | "work_planning_started" }
->;
+type StoreInitializedEvent = Omit<
+  WorkflowEventEnvelope<{ readonly storeSetId: string }>,
+  "type" | "workId" | "taskId"
+> & { readonly type: "store_set_initialized" };
+
+export type StoredWorkflowEvent =
+  Extract<DomainEvent, { type: "work_created" | "work_planning_started" }> | StoreInitializedEvent;
 
 export type EventCodecError =
   | "invalid_json"
+  | "duplicate_json_key"
   | "invalid_envelope"
   | "unsupported_version"
   | "unsupported_event_type"
@@ -127,7 +137,11 @@ function validateEvent(
   }
   if (version !== VERSION) return err("unsupported_version");
   const type = envelope["type"];
-  if (type !== "work_created" && type !== "work_planning_started") {
+  if (
+    type !== "work_created" &&
+    type !== "work_planning_started" &&
+    type !== "store_set_initialized"
+  ) {
     return err(typeof type === "string" ? "unsupported_event_type" : "invalid_envelope");
   }
 
@@ -146,7 +160,6 @@ function validateEvent(
   const causationId = envelope["causationId"];
   if (
     !id ||
-    !workId ||
     !occurredAt?.ok ||
     (tokens !== undefined && recordedInstant !== occurredAt.value) ||
     !actorSource.ok ||
@@ -186,7 +199,6 @@ function validateEvent(
     id,
     occurredAt: occurredAt.value,
     projectId,
-    workId,
     correlationId,
     ...(causationId === undefined ? {} : { causationId }),
     ...(actor.ok ? { actor: actor.value } : {}),
@@ -194,8 +206,19 @@ function validateEvent(
     commit: { id: commitId, index, count },
   };
   const rawPayload = envelope["payload"];
+  if (type === "store_set_initialized") {
+    if (envelope["workId"] !== undefined) return err("invalid_envelope");
+    if (count !== 1) return err("invalid_commit_position");
+    const payload = record(rawPayload, ["storeSetId"]);
+    const storeSetId = payload?.["storeSetId"];
+    if (typeof storeSetId !== "string" || storeSetId.length === 0) return err("invalid_payload");
+    return ok({ ...common, type, payload: { storeSetId } });
+  }
+  if (!workId) return err("invalid_envelope");
   if (type === "work_planning_started") {
-    return record(rawPayload, []) ? ok({ ...common, type, payload: {} }) : err("invalid_payload");
+    return record(rawPayload, [])
+      ? ok({ ...common, workId, type, payload: {} })
+      : err("invalid_payload");
   }
 
   const payload = record(rawPayload, CREATE_KEYS);
@@ -217,6 +240,7 @@ function validateEvent(
 
   return ok({
     ...common,
+    workId,
     type,
     payload: {
       workId,
@@ -228,6 +252,30 @@ function validateEvent(
       correlationId,
     },
   });
+}
+
+/** Inspect property names after JSON.parse has verified the grammar. */
+function hasDuplicateJsonKey(text: string): boolean {
+  const objects: Set<string>[] = [];
+  for (let index = 0; index < text.length; index += 1) {
+    const token = text[index];
+    if (token === "{") objects.push(new Set());
+    else if (token === "}") objects.pop();
+    else if (token === '"') {
+      const start = index;
+      for (index += 1; text[index] !== '"'; index += 1) {
+        if (text[index] === "\\") index += 1;
+      }
+      let next = index + 1;
+      while (/[ \t\r\n]/.test(text[next] ?? "")) next += 1;
+      if (text[next] !== ":") continue;
+      const keys = objects[objects.length - 1]!;
+      const key = JSON.parse(text.slice(start, index + 1)) as string;
+      if (keys.has(key)) return true;
+      keys.add(key);
+    }
+  }
+  return false;
 }
 
 /** Decode one complete line. Error codes carry no input text or field values. */
@@ -253,6 +301,7 @@ export function decodeStoredEvent(
   } catch {
     return err("invalid_json");
   }
+  if (hasDuplicateJsonKey(text)) return err("duplicate_json_key");
   const event = validateEvent(input, expectedProjectId, tokens);
   if (event.ok && !canonicalJson(event.value).ok) return err("invalid_json_value");
   return event;
@@ -262,10 +311,22 @@ export function decodeStoredEvent(
 export function encodeStoredEvent(
   input: unknown,
   expectedProjectId: ProjectId,
-): Result<{ readonly event: StoredWorkflowEvent; readonly line: string }, EventCodecError> {
+  limits?: EventLineLimits,
+): Result<
+  { readonly event: StoredWorkflowEvent; readonly line: string; readonly byteLength: number },
+  EventCodecError | BoundedEventJsonError
+> {
   const event = validateEvent(input, expectedProjectId);
   if (!event.ok) return event;
+  if (limits !== undefined) {
+    const encoded = boundedEventJson(event.value, limits);
+    return encoded.ok ? ok({ event: event.value, ...encoded.value }) : encoded;
+  }
   const encoded = canonicalJson(event.value);
   if (!encoded.ok) return err("invalid_json_value");
-  return ok({ event: event.value, line: encoded.value });
+  return ok({
+    event: event.value,
+    line: encoded.value,
+    byteLength: Buffer.byteLength(encoded.value, "utf8") + 1,
+  });
 }

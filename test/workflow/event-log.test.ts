@@ -1,14 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
+  canonicalJson,
   createWork,
   executeCommand,
   parseProjectId,
   type WorkSource,
 } from "../../src/workflow/domain/index.js";
+import { boundedEventJson } from "../../src/workflow/storage/bounded-event-json.js";
 import {
   prepareEventCommit,
   scanEventLog,
   type EventLogError,
+  type EventWriteLimits,
 } from "../../src/workflow/storage/event-log.js";
 import { at, entityId, mustCommit, mustOk, testDeps } from "./domain/helpers/fixtures.js";
 
@@ -16,6 +19,18 @@ const project = mustOk(parseProjectId("prj_Storage"));
 const foreignProject = mustOk(parseProjectId("prj_Other"));
 const actor = { kind: "user", id: "local" } as const;
 const now = at("2026-12-12T00:34:56.789Z");
+const limits: EventWriteLimits = { maxLineBytes: 32_768, maxCommitBytes: 65_536, maxDepth: 3 };
+const initialized = {
+  schemaVersion: 1,
+  type: "store_set_initialized",
+  id: "evt_Initialization",
+  projectId: project,
+  occurredAt: now,
+  actorSource: "adde_self",
+  correlationId: "initialization",
+  commit: { id: "cmt_Initialization", index: 1, count: 1 },
+  payload: { storeSetId: "vault identity 0/α" },
+} as const;
 
 function workEvents(seed: string, source: WorkSource = { kind: "cli" }) {
   const deps = testDeps(seed);
@@ -149,6 +164,154 @@ describe("v2 event commit bytes", () => {
   });
 });
 
+describe("stored event encoding limits", () => {
+  it("keeps canonical Unicode and escaping across string chunks and charges the final LF", () => {
+    const { creation } = workEvents("Chunk");
+    const title = "x".repeat(1023) + "🙂" + '"\\\n\r\u0000업무π'.repeat(150);
+    const event = { ...creation, payload: { ...creation.payload, title } };
+    const unbounded = mustOk(prepareEventCommit([event], project)).bytes;
+    const size = unbounded.length;
+    expect(size).toBeGreaterThan(unbounded.toString("utf8").length);
+    const exact = { ...limits, maxLineBytes: size, maxCommitBytes: size };
+    expect(mustOk(prepareEventCommit([event], project, exact)).bytes).toEqual(unbounded);
+    expect(prepareEventCommit([event], project, { ...exact, maxLineBytes: size - 1 })).toEqual({
+      ok: false,
+      error: "event_bytes_exceeded",
+    });
+    expect(prepareEventCommit([event], project, { ...exact, maxCommitBytes: size - 1 })).toEqual({
+      ok: false,
+      error: "result_bytes_exceeded",
+    });
+    expect(scanEventLog(unbounded, project).commits[0]?.events[0]).toEqual(event);
+  });
+
+  it("includes each LF in the result byte limit for a multi-event commit", () => {
+    const a = workEvents("BudgetA").creation;
+    const b = workEvents("BudgetB").creation;
+    const first = { ...a, commit: { ...a.commit, count: 2 } };
+    const second = { ...b, commit: { ...first.commit, index: 2 } };
+    const events = [first, second];
+    const unbounded = mustOk(prepareEventCommit(events, project)).bytes;
+    const firstLineBytes = unbounded.indexOf(0x0a) + 1;
+    const maxLineBytes = Math.max(firstLineBytes, unbounded.length - firstLineBytes);
+    const exact = { ...limits, maxLineBytes, maxCommitBytes: unbounded.length };
+    expect(mustOk(prepareEventCommit(events, project, exact)).bytes).toEqual(unbounded);
+    expect(
+      prepareEventCommit(events, project, { ...exact, maxCommitBytes: unbounded.length - 1 }),
+    ).toEqual({ ok: false, error: "result_bytes_exceeded" });
+  });
+
+  it("checks the depth of the entire envelope including its empty payload container", () => {
+    const { creation, planning } = workEvents("Depth");
+    expect(prepareEventCommit([creation], project, { ...limits, maxDepth: 2 })).toEqual({
+      ok: false,
+      error: "event_depth_exceeded",
+    });
+    expect(prepareEventCommit([creation], project, { ...limits, maxDepth: 3 }).ok).toBe(true);
+    expect(prepareEventCommit([planning], project, { ...limits, maxDepth: 1 })).toEqual({
+      ok: false,
+      error: "event_depth_exceeded",
+    });
+    expect(prepareEventCommit([planning], project, { ...limits, maxDepth: 2 }).ok).toBe(true);
+    expect(
+      boundedEventJson(
+        { empty: {} },
+        { maxLineBytes: 100, remainingCommitBytes: 100, maxDepth: 1 },
+      ),
+    ).toEqual({ ok: false, error: "event_depth_exceeded" });
+  });
+
+  it("charges bounded long property names and keeps their canonical ordering", () => {
+    const key = "z".repeat(1023) + '🙂"한\\';
+    const event = { [key]: "value", a: "earlier" };
+    const canonical = mustOk(canonicalJson(event));
+    const byteLength = Buffer.byteLength(canonical, "utf8") + 1;
+    const exact = { maxLineBytes: byteLength, remainingCommitBytes: byteLength, maxDepth: 1 };
+    expect(mustOk(boundedEventJson(event, exact))).toEqual({ line: canonical, byteLength });
+    expect(boundedEventJson(event, { ...exact, maxLineBytes: byteLength - 1 })).toEqual({
+      ok: false,
+      error: "event_bytes_exceeded",
+    });
+  });
+
+  it("rejects a lone surrogate in a bounded string chunk", () => {
+    const { creation } = workEvents("Surrogate");
+    const title = "x".repeat(1023) + "\ud800" + "x";
+    expect(
+      prepareEventCommit(
+        [{ ...creation, payload: { ...creation.payload, title } }],
+        project,
+        limits,
+      ),
+    ).toEqual({ ok: false, error: "invalid_json_value" });
+  });
+
+  it.each([
+    { maxLineBytes: 0 },
+    { maxLineBytes: 1.5 },
+    { maxCommitBytes: Infinity },
+    { maxCommitBytes: Number.MAX_SAFE_INTEGER + 1 },
+    { maxDepth: -1 },
+    { maxDepth: NaN },
+  ])("rejects invalid limit configuration %j", (invalid) => {
+    const { creation } = workEvents("InvalidLimits");
+    expect(prepareEventCommit([creation], project, { ...limits, ...invalid })).toEqual({
+      ok: false,
+      error: "invalid_write_limits",
+    });
+  });
+});
+
+describe("store initialization event", () => {
+  it("preserves the supplied opaque store ID in the initial commit", () => {
+    const first = mustOk(prepareEventCommit([initialized], project, limits));
+    const { creation } = workEvents("Initialized");
+    const following = mustOk(prepareEventCommit([creation], project, limits));
+    const scan = scanEventLog(Buffer.concat([first.bytes, following.bytes]), project);
+    expect(scan.issue).toBeNull();
+    expect(scan.commits.map((commit) => commit.events)).toEqual([[initialized], [creation]]);
+  });
+
+  it("stops at an initialization event after any verified commit", () => {
+    const { creation } = workEvents("Misplaced");
+    const second = line({
+      ...initialized,
+      id: "evt_SecondInit",
+      commit: { ...initialized.commit, id: "cmt_SecondInit" },
+    });
+    for (const head of [line(creation), line(initialized)]) {
+      expect(scanEventLog(Buffer.concat([head, second]), project)).toMatchObject({
+        verifiedEnd: head.length,
+        issue: { code: "misplaced_store_initialization", offset: head.length },
+      });
+    }
+  });
+
+  const invalid: [unknown, EventLogError][] = [
+    [{ ...initialized, payload: { storeSetId: "" } }, "invalid_payload"],
+    [{ ...initialized, payload: {} }, "invalid_payload"],
+    [{ ...initialized, payload: { storeSetId: { id: "another" } } }, "invalid_payload"],
+    [{ ...initialized, workId: "wrk_Unexpected" }, "invalid_envelope"],
+    [{ ...initialized, taskId: "tsk_Unexpected" }, "invalid_envelope"],
+    [{ ...initialized, commit: { ...initialized.commit, count: 2 } }, "invalid_commit_position"],
+    [
+      { ...initialized, commit: { ...initialized.commit, count: 2, index: 2 } },
+      "invalid_commit_position",
+    ],
+  ];
+
+  it.each(invalid)(
+    "rejects invalid initialization payloads, membership and positions",
+    (event, code) => {
+      expect(prepareEventCommit([event], project, limits)).toEqual({ ok: false, error: code });
+      expect(scanEventLog(line(event), project)).toMatchObject({
+        verifiedEnd: 0,
+        issue: { code, offset: 0 },
+      });
+    },
+  );
+});
+
 describe("single-segment event log verification", () => {
   const { creation, planning } = workEvents("Segment");
   const prefix = line(creation);
@@ -201,6 +364,30 @@ describe("single-segment event log verification", () => {
       expect(scan.interruptedLine).toBeNull();
       expect(scan.issue).toEqual({ code, offset: prefix.length });
     }
+  });
+
+  it.each([
+    ['"schemaVersion":1', '"schemaVersion":1,"schemaVersion":1'],
+    ['"count":1', '"count":1,"\\u0063ount" : 1'],
+    ['"id":"local"', '"id":"local","i\\u0064":"local"'],
+    ['"kind":"cli"', '"kind":"cli","kind":"cli"'],
+    ['"payload":{', '"payload":{"nested":[{"entry":1,"\\u0065ntry":1}],'],
+  ])("rejects duplicate raw JSON property names even when their values agree", (from, to) => {
+    const raw = line(workEvents("DuplicateKeys").creation).toString("utf8");
+    const changed = raw.replace(from, to);
+    expect(changed).not.toBe(raw);
+    const scan = scanEventLog(Buffer.concat([prefix, Buffer.from(changed)]), project);
+    expect(scan.verifiedEnd).toBe(prefix.length);
+    expect(scan.issue).toEqual({ code: "duplicate_json_key", offset: prefix.length });
+  });
+
+  it("keeps property-name scopes separate and ignores quoted JSON syntax inside string values", () => {
+    const original = workEvents("QuotedKeys").creation;
+    const title = '{"nested":{"id":1,"id":2}}\\" { ] }';
+    const event = { ...original, payload: { ...original.payload, title } };
+    const parsed = scanEventLog(line(event), project);
+    expect(parsed.issue).toBeNull();
+    expect(parsed.commits[0]?.events).toEqual([event]);
   });
 
   it("holds a pending commit when its second record lacks LF or is malformed", () => {

@@ -7,6 +7,7 @@ import {
   type ProjectId,
   type Result,
 } from "../domain/index.js";
+import type { BoundedEventJsonError } from "./bounded-event-json.js";
 import {
   decodeStoredEvent,
   encodeStoredEvent,
@@ -16,12 +17,38 @@ import {
 
 export type EventLogError =
   | EventCodecError
+  | BoundedEventJsonError
   | "invalid_project_id"
   | "invalid_utf8"
   | "invalid_commit_order"
+  | "invalid_write_limits"
+  | "misplaced_store_initialization"
   | "duplicate_event_id"
   | "repeated_commit_id"
   | "incomplete_commit";
+
+export interface EventWriteLimits {
+  readonly maxLineBytes: number;
+  readonly maxCommitBytes: number;
+  readonly maxDepth: number;
+}
+
+function validLimit(value: unknown, minimum: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= minimum;
+}
+
+function readWriteLimits(input: EventWriteLimits): EventWriteLimits | undefined {
+  if (input === null || typeof input !== "object" || types.isProxy(input)) return;
+  function value(key: keyof EventWriteLimits): unknown {
+    return Object.getOwnPropertyDescriptor(input, key)?.value;
+  }
+  const maxLineBytes = value("maxLineBytes");
+  const maxCommitBytes = value("maxCommitBytes");
+  const maxDepth = value("maxDepth");
+  if (validLimit(maxLineBytes, 1) && validLimit(maxCommitBytes, 1) && validLimit(maxDepth, 0)) {
+    return { maxLineBytes, maxCommitBytes, maxDepth };
+  }
+}
 
 export interface VerifiedEventCommit {
   readonly id: CommitId;
@@ -84,6 +111,9 @@ export function scanEventLog(bytes: Uint8Array, expectedProjectId: ProjectId): E
     const decoded = decodeStoredEvent(line, expectedProjectId);
     if (!decoded.ok) return stop(decoded.error);
     const event = decoded.value;
+    if (event.type === "store_set_initialized" && offset !== 0) {
+      return stop("misplaced_store_initialization");
+    }
     if (seenCommits.has(event.commit.id)) return stop("repeated_commit_id");
     const issue = checkMember(event, pending, seenEvents);
     if (issue) return stop(issue);
@@ -107,29 +137,42 @@ export function scanEventLog(bytes: Uint8Array, expectedProjectId: ProjectId): E
   };
 }
 
-/** Prepare LF-terminated bytes for exactly one complete ordinary commit. */
+/** Prepare LF-terminated bytes for one ordinary or store initialization commit. */
 export function prepareEventCommit(
   events: readonly unknown[],
   expectedProjectId: ProjectId,
+  limits?: EventWriteLimits,
 ): Result<{ readonly id: CommitId; readonly bytes: Buffer }, EventLogError> {
   if (typeof expectedProjectId !== "string" || !parseProjectId(expectedProjectId).ok) {
     return err("invalid_project_id");
   }
   if (types.isProxy(events) || !Array.isArray(events)) return err("invalid_commit_order");
+  const writeLimits = limits === undefined ? undefined : readWriteLimits(limits);
+  if (limits !== undefined && writeLimits === undefined) return err("invalid_write_limits");
 
   const pending: StoredWorkflowEvent[] = [];
   const lines: string[] = [];
   const seenEvents = new Set<string>();
+  let usedBytes = 0;
   for (let index = 0; index < events.length; index += 1) {
     const descriptor = Object.getOwnPropertyDescriptor(events, index);
     if (!descriptor || !Object.hasOwn(descriptor, "value")) return err("invalid_commit_order");
-    const encoded = encodeStoredEvent(descriptor.value, expectedProjectId);
+    const encoded = encodeStoredEvent(
+      descriptor.value,
+      expectedProjectId,
+      writeLimits && {
+        maxLineBytes: writeLimits.maxLineBytes,
+        maxDepth: writeLimits.maxDepth,
+        remainingCommitBytes: writeLimits.maxCommitBytes - usedBytes,
+      },
+    );
     if (!encoded.ok) return encoded;
-    const { event, line } = encoded.value;
+    const { event, line, byteLength } = encoded.value;
     const issue = checkMember(event, pending, seenEvents);
     if (issue) return err(issue);
     pending.push(event);
     lines.push(line);
+    usedBytes += byteLength;
   }
 
   const first = pending[0];

@@ -12,6 +12,7 @@ const read = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NO
 // Darwin sys/fcntl.h. These locks follow the lifetime of the open descriptor.
 export const exclusive = 0x20;
 const shared = 0x10;
+const lifetimeCheckMs = 250;
 
 export function physicalId(stat: fs.BigIntStats) {
   return `${stat.dev}-${stat.ino}-${stat.birthtimeNs}`;
@@ -162,10 +163,10 @@ function preload() {
   const daemon = checkedFile(fs.fstatSync(fd, { bigint: true }), daemonPath, binding.daemon);
   checkedFile(fs.lstatSync(daemonPath, { bigint: true }), daemonPath, daemon);
   if (fs.fstatSync(fd).size !== 0) throw new Error("이미 기동한 시험 데몬 등록입니다.");
+  const request = join(path, requestName);
   let requested = false;
   let bootRecorded = false;
-  function afterBoot() {
-    if (bootRecorded) return;
+  function recordBoot() {
     try {
       ownedDirectory(project, undefined, false);
       ownedDirectory(dirname(runtime), undefined, false);
@@ -184,42 +185,45 @@ function preload() {
         !(Date.parse(boot.bootedAt) >= Date.parse(state.startedAt)) ||
         !process.listenerCount("SIGTERM")
       )
-        return;
+        return false;
       ownedDirectory(path, binding.slot);
       checkedFile(fs.lstatSync(daemonPath, { bigint: true }), daemonPath, daemon);
+      if (fs.fstatSync(fd).size !== 0) return false;
+      fs.writeFileSync(fd, JSON.stringify({ worker, pid: process.pid } satisfies DaemonReady));
+      return true;
     } catch {
+      return false;
+    }
+  }
+  const lifetime = setInterval(() => {
+    if (!bootRecorded) bootRecorded = recordBoot();
+    if (!bootRecorded || !process.listenerCount("SIGTERM")) return;
+    try {
+      if (lockHeld(workerPath, worker) || lockHeld(binding.manager, binding.managerFile)) return;
+      ownedDirectory(base, binding.base, false);
+      ownedDirectory(path, binding.slot);
+      if (
+        readLease(binding.manager, binding.managerFile).hash !== binding.managerHash ||
+        readLease(workerPath, worker).hash !== hash
+      )
+        return;
+      checkedFile(fs.lstatSync(daemonPath, { bigint: true }), daemonPath, daemon);
+      try {
+        fs.mkdirSync(request, { mode: 0o700 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+      ownedDirectory(request);
+    } catch {
+      // 소유나 요청을 확인할 수 없으면 다음 확인을 기다린다.
       return;
     }
-    bootRecorded = true;
-    const request = join(path, requestName);
-    const watcher = fs.watch(path, { persistent: false }, () => {
-      if (requested || !process.listenerCount("SIGTERM")) return;
-      // 수신자도 실행권이 원 관리자나 원 워커에 남았는지 판정한다.
-      try {
-        ownedDirectory(path, binding.slot);
-        ownedDirectory(request);
-        if (
-          readLease(binding.manager, binding.managerFile).hash !== binding.managerHash ||
-          readLease(workerPath, worker).hash !== hash ||
-          lockHeld(binding.manager, binding.managerFile) ||
-          lockHeld(workerPath, worker)
-        )
-          return;
-        checkedFile(fs.lstatSync(daemonPath, { bigint: true }), daemonPath, daemon);
-      } catch {
-        return;
-      }
-      requested = true;
-      watcher.close();
-      process.emit("SIGTERM", "SIGTERM");
-    });
-    watcher.on("error", () => watcher.close());
-    fs.writeFileSync(fd, JSON.stringify({ worker, pid: process.pid } satisfies DaemonReady));
-    bootWatcher.close();
-  }
-  const bootWatcher = fs.watch(project, { persistent: false }, afterBoot);
-  bootWatcher.on("error", () => bootWatcher.close());
+    requested = true;
+    clearInterval(lifetime);
+    process.emit("SIGTERM", "SIGTERM");
+  }, lifetimeCheckMs).unref();
   process.once("exit", (code) => {
+    clearInterval(lifetime);
     if (!requested || code !== 0) return;
     try {
       ownedDirectory(path, binding.slot);

@@ -8,7 +8,7 @@
   },
   "repository": {
     "test/helpers/run-ownership.ts": [
-      "setup | fs.mkdtempSync(join(project.config.root, \".adde-test-run-\"))"
+      "setup | fs.mkdtempSync(join(projectRoot, \".adde-test-run-\"))"
     ],
     "test/static/phase1-exit-static.test.ts": [
       "describe SC-065: 보호 시험 파일은 바뀌지 않는다 > it %s에서 원본과 같은 바이트라도 실행 파일이거나 원본을 가리키는 링크이면 변경 목록에 남는다 | fs.mkdtempSync(fileURLToPath(new URL(\".sc065-\", ROOT)))"

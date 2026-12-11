@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
-import { tmpdir } from "node:os";
 import { performance } from "node:perf_hooks";
-import { basename, isAbsolute, join } from "node:path";
+import { basename, join } from "node:path";
 import type { TestProject } from "vitest/node";
 import {
   caseRecord,
   identity,
   ownerFile,
+  readRegisteredRunRoot,
   registerRunOwner,
   reportPriorRuns,
 } from "./prior-test-runs.js";
@@ -45,17 +45,7 @@ function check(expected: Directory) {
 type ActiveRun = Run & { root: string };
 
 function readActiveRun(run: Run): ActiveRun {
-  const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
-  const fd = fs.openSync(join(run.control.path, "location"), flags);
-  try {
-    if (!fs.fstatSync(fd).isFile()) throw new Error("실행 위치 기록의 형태를 확인할 수 없습니다.");
-    const root = fs.readFileSync(fd, "utf8");
-    if (!isAbsolute(root) || root !== join(tmpdir(), run.name))
-      throw new Error("실행 위치가 등록한 디렉터리 이름과 다릅니다.");
-    return { ...run, root };
-  } finally {
-    fs.closeSync(fd);
-  }
+  return { ...run, root: readRegisteredRunRoot(run) };
 }
 
 function checkRoot(run: ActiveRun) {
@@ -74,9 +64,7 @@ function claimRoot(run: Run): ActiveRun | undefined {
     return undefined;
   }
   // 이 실행의 첫 소유자만 실제 경로를 만든다. EEXIST인 외부 경로에는 쓰지 않는다.
-  const root = join(tmpdir(), run.name);
-  if (!isAbsolute(root)) throw new Error("시험 임시 루트에는 절대 경로가 필요합니다.");
-  fs.writeFileSync(join(run.control.path, "location"), root, { flag: "wx", mode: 0o600 });
+  const { root } = readActiveRun(run);
   fs.mkdirSync(root, { mode: 0o700 });
   fs.mkdirSync(join(root, run.marker));
   fs.mkdirSync(join(run.control.path, "ready-" + directory(root).identity));
@@ -280,7 +268,7 @@ function inspect(descriptor: Run, owner: ReturnType<typeof registerRunOwner>) {
     fs.rmdirSync(descriptor.control.path);
     return;
   }
-  if (!controls.includes("requested") || !controls.includes("location"))
+  if (!controls.includes("requested"))
     throw new Error(`실행 루트 할당을 확인하지 못했습니다: ${descriptor.control.path}`);
   const run = readActiveRun(descriptor);
   const physical = checkRoot(run);
@@ -289,7 +277,7 @@ function inspect(descriptor: Run, owner: ReturnType<typeof registerRunOwner>) {
     const match = caseRecord.exec(entry);
     return match ? [{ entry, name: match[1]!, identity: match[2]! }] : [];
   });
-  if (!controls.includes(ready) || controls.length !== cases.length + 3)
+  if (!controls.includes(ready) || controls.length !== cases.length + 2)
     throw new Error(`실행 등록 기록을 확인할 수 없습니다: ${run.control.path}`);
   const known = new Set([run.marker, ...cases.map((item) => item.name)]);
   const findings = fs.readdirSync(run.root).filter((name) => !known.has(name));
@@ -319,14 +307,14 @@ function inspect(descriptor: Run, owner: ReturnType<typeof registerRunOwner>) {
   fs.rmdirSync(run.root);
   for (const name of [...cases.map((item) => item.entry), ready, "requested"])
     fs.rmdirSync(join(run.control.path, name));
-  fs.unlinkSync(join(run.control.path, "location"));
   owner.remove();
   fs.rmdirSync(run.control.path);
 }
 
 export default function setup(project: TestProject) {
-  const finish = observeWorktree(project.config.root);
-  const control = directory(fs.mkdtempSync(join(project.config.root, ".adde-test-run-")));
+  const projectRoot = fs.realpathSync.native(project.config.root);
+  const finish = observeWorktree(projectRoot);
+  const control = directory(fs.mkdtempSync(join(projectRoot, ".adde-test-run-")));
   const run = {
     control,
     name: "adde-test-" + randomUUID(),
@@ -335,7 +323,7 @@ export default function setup(project: TestProject) {
   let owner: ReturnType<typeof registerRunOwner> | undefined;
   try {
     owner = registerRunOwner(run);
-    reportPriorRuns(project.config.root, run, owner.supported);
+    reportPriorRuns(projectRoot, run, owner.supported);
     project.provide("addeOwnedRun", run);
     const registered = owner;
     return () =>

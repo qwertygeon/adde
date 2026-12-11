@@ -21,7 +21,7 @@
   },
   {
     "path": "test/helpers/run-ownership.ts",
-    "sha256": "fca856fe9c15b68fb9f9739c56251538d5b90e6d2675f6474a128ac2fbe86b03",
+    "sha256": "a1c67dad2913aed5f72a9880e81dc3eb4c1ac0b9dd5d5a1470c97460b96fe9b6",
     "tokens": ["delay"]
   },
   {

@@ -51,7 +51,9 @@ function get(path: string) {
   if (!entry) throw error("ENOENT");
   return entry;
 }
-vi.mock("node:os", () => ({ hostname: () => "fixture-host" }));
+// 이 파일은 조회와 보고만 모델링한다. 실제 회수는 격리 파일시스템의 전용 시험이 다룬다.
+vi.mock("./reclaim-released-runs.js", () => ({ reclaimPriorRuns: () => [] }));
+vi.mock("node:os", () => ({ hostname: () => "fixture-host", tmpdir: () => "/test-tmp" }));
 vi.mock("node:fs", () => ({
   default: {
     constants: { O_RDONLY: 0, O_NOFOLLOW: 256, O_NONBLOCK: 1024 },
@@ -109,7 +111,7 @@ function inspect(supported = true) {
   reportPriorRuns(root, current, supported);
   return warn.mock.calls.map(([line, error]) => {
     if (error) throw error;
-    const prefix = "이전 Vitest globalSetup의 등록 및 종료 판정 (자료 보존) ";
+    const prefix = "이전 Vitest globalSetup의 등록 및 종료 판정 ";
     expect(line.startsWith(prefix)).toBe(true);
     return JSON.parse(line.slice(prefix.length));
   });
@@ -185,7 +187,7 @@ it("예전 형식·PID와 시각만 남은 기록·다른 제어 폴더의 복�
   expect(rows.map((row) => [row.ownership, row.execution, row.reason])).toEqual([
     ["unconfirmed", "unknown", "legacy-layout"],
     ["unconfirmed", "unknown", "record-mismatch"],
-    ["registered", "ended", "exclusive-lock-released"],
+    ["registered", "ended", "worktree-origin-unverified"],
     ["unconfirmed", "unknown", "record-mismatch"],
     ["unconfirmed", "unknown", "control-permissions"],
     ["unconfirmed", "unknown", "owner-record-missing"],

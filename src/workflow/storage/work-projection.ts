@@ -19,7 +19,9 @@ function fields(work: WorkRecord): SQLInputValue[] {
       ? source.documentId
       : source.kind === "spawn"
         ? source.causingTaskId
-        : null;
+        : source.kind === "notion_submission"
+          ? source.receiptId
+          : null;
   return [
     work.id,
     work.projectId,

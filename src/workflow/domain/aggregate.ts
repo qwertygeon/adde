@@ -62,6 +62,7 @@ export interface OccurrenceInput {
 /** 계약 "Work definition and occurrence contract" 의 `WorkSource` 형태 그대로. */
 export type WorkSource =
   | { readonly kind: "markdown"; readonly documentId: string }
+  | { readonly kind: "notion_submission"; readonly receiptId: string }
   | { readonly kind: "cli" }
   | { readonly kind: "spawn"; readonly causingTaskId: TaskId }
   | {

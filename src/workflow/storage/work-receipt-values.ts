@@ -143,6 +143,10 @@ function submission(input: Input, invalid: Invalid): WorkSubmission {
   };
 }
 
+export function parseOrigin(input: unknown): SubmissionOrigin {
+  return Object.freeze(origin(record(input, ORIGIN_KEYS, invalidSubmission), invalidSubmission));
+}
+
 export function parseSubmission(input: unknown): WorkSubmission {
   return Object.freeze(
     submission(record(input, SUBMISSION_KEYS, invalidSubmission), invalidSubmission),

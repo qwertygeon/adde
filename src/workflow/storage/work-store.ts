@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import {
+  createNotionWork,
+  type DomainDeps,
   isEngineCommit,
   ok,
   type CommitId,
@@ -9,7 +11,9 @@ import {
   type WorkId,
 } from "../domain/index.js";
 import type { SqliteModule } from "../sqlite.js";
+import { isNotionCreation } from "./event-codec.js";
 import type { EventLogAnchor, EventLogFileIo } from "./event-log-file.js";
+import { verifiedDraft } from "./notion-input.js";
 import { prepareEventCommit } from "./event-log.js";
 import { fail, run, value, type StoreInitializationError } from "./store-files.js";
 import { readQueueHistory, type WorkHistory } from "./work-history.js";
@@ -139,6 +143,7 @@ function match(
   if (found.kind !== "new") {
     const work = store.history.works.get(found.receipt.workId);
     if (!work || work.creationId !== found.receipt.commitId) fail("store_set_diverged");
+    if (work.aggregate.work.source.kind === "notion_submission") fail("invalid_submission");
     const originalDocumentId = receiptDocumentId(work.aggregate.work.source);
     if (originalDocumentId === null) fail("store_set_diverged");
     if (candidateDocumentId !== undefined && candidateDocumentId !== originalDocumentId)
@@ -244,6 +249,7 @@ export function commitWork(
       first.commit.id !== commit.id
     )
       fail("unsupported_work_commit");
+    if (isNotionCreation(first)) fail("invalid_submission");
     const workId = first.workId;
     const version = expected === null ? null : { ...expected };
     if ((first.type === "work_created") !== (version === null)) fail("stale_work_base");
@@ -296,22 +302,60 @@ export function commitWork(
           if (!currentBasis(store, basis)) fail("stale_work_base");
           if (!prepared) fail("invalid_write_limits");
           const { bytes } = value(prepared);
-          if (
-            bytes.length > store.options.maxAppendBytes ||
-            bytes.length > store.options.maxSegmentBytes - prefix.length
-          )
-            fail("append_limit");
-          const next = readQueueHistory(Buffer.concat([prefix, bytes]), base);
           const receipt = input && makeReceipt(base.projectId, workId, id, input);
-          const intent = prepareWorkIntent(base, history, next, bytes, receipt);
-          await store.check();
-          persistWorkIntent(store.queue, intent);
-          const published = await store.publish(intent, next);
-          if (!published.ok || published.value.kind !== "completed") fail("invalid_work_state");
+          await publishWork(store, bytes, receipt);
           return { kind: "committed", workId, commitId: id, receipt };
         },
         io,
       ),
     );
   }, "invalid_work_state");
+}
+
+/** The registered reader holds the lease and rechecked both the row and page.
+ * Generic Work commands may never provide this source, including through commit replay. */
+export async function publishNotionDraft(
+  store: WorkSession,
+  deps: DomainDeps,
+  submission: WorkSubmission,
+) {
+  const request = verifiedDraft(submission);
+  if (!request || request.projectId !== store.base.projectId) fail("invalid_submission");
+  const input = parseSubmission(submission);
+
+  const created = createNotionWork(deps, request);
+  if (created.kind !== "committed") fail("invalid_submission");
+  const { commit } = created;
+  const first = commit.events[0];
+  if (
+    !isEngineCommit(commit) ||
+    commit.events.length !== 1 ||
+    !isNotionCreation(first) ||
+    !first.workId ||
+    first.projectId !== store.base.projectId ||
+    first.commit.id !== commit.id ||
+    store.history.works.has(first.workId)
+  )
+    fail("invalid_commit");
+  const receipt = makeReceipt(store.base.projectId, first.workId, commit.id, input);
+  const { bytes } = value(
+    prepareEventCommit(commit.events, store.base.projectId, store.options.writeLimits),
+  );
+  await publishWork(store, bytes, receipt);
+  return { kind: "committed" as const, workId: first.workId, commitId: commit.id, receipt };
+}
+
+async function publishWork(store: WorkSession, bytes: Buffer, receipt: SubmissionReceipt | null) {
+  const { base, history, prefix } = store;
+  if (
+    bytes.length > store.options.maxAppendBytes ||
+    bytes.length > store.options.maxSegmentBytes - prefix.length
+  )
+    fail("append_limit");
+  const next = readQueueHistory(Buffer.concat([prefix, bytes]), base);
+  const intent = prepareWorkIntent(base, history, next, bytes, receipt);
+  await store.check();
+  persistWorkIntent(store.queue, intent);
+  const published = await store.publish(intent, next);
+  if (!published.ok || published.value.kind !== "completed") fail("invalid_work_state");
 }

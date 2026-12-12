@@ -30,7 +30,7 @@ import { verifiedControlDigest } from "./control-receipts.js";
 import { extendSubmissions, keyDigest, requireRetainedControl } from "./refusal-migration.js";
 import { readQueueHistory } from "./work-history.js";
 import { readQueueState, verifyBoundary, type WorkBoundary } from "./work-intent.js";
-import { requireRetainedReceipts } from "./work-receipts.js";
+import { requireRetainedReceipts, verifyNotionReceipts } from "./work-receipts.js";
 import type { WorkSession } from "./work-store-session.js";
 
 interface MigrationContext {
@@ -244,6 +244,7 @@ export async function verifyUpgradedQueue(
           verifyAnchor(prefix, store.base.anchor.identity, old.base.anchor);
           const history = readQueueHistory(prefix, old.base);
           verifyBoundary(old.base, history);
+          verifyNotionReceipts(copy, history);
           if (old.base.queueFormat !== undefined) verifiedControlDigest(copy, history);
           withinTransaction(store.queue, "BEGIN", () => {
             checkFinal(store.queue, store, expected);

@@ -3,13 +3,18 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   canonicalJson,
+  err,
+  ok,
+  type Result,
   parseEntityId,
   type CommitId,
   type ProjectId,
   type WorkId,
 } from "../domain/index.js";
+import { isNotionCreation } from "./event-codec.js";
 import type { EventLogAnchor } from "./event-log-file.js";
-import { activeQueueMatches, fail } from "./store-files.js";
+import { StoreInitializationDbError } from "./store-db-error.js";
+import { activeQueueMatches, fail, InitializationError } from "./store-files.js";
 import type { InitializationLogFailure } from "./store-init-sqlite.js";
 import { one, verifyWriteSettings, withinTransaction } from "./store-schema.js";
 import { queueSnapshot, workQueueInfo, type QueueAccess } from "./work-queue.js";
@@ -25,8 +30,11 @@ import {
 } from "./control-receipts.js";
 import {
   insertReceipt,
+  verifyNotionReceipt,
+  verifyNotionReceipts,
   receiptDocumentId,
   receiptDigest,
+  receiptForWork,
   matchSubmission,
   parseReceipt,
   type SubmissionReceipt,
@@ -304,7 +312,8 @@ export function prepareWorkIntent(
     fail("invalid_work_state");
   const work = history.works.get(event.workId)?.aggregate.work;
   if (!work) fail("invalid_work_state");
-  if (
+  if (isNotionCreation(event)) verifyNotionReceipt(event, receipt);
+  else if (
     receipt &&
     (event.type !== "work_created" ||
       receiptDocumentId(work.source) === null ||
@@ -426,7 +435,12 @@ export function pendingWork(
   const bytes = row["bytes"];
   const mutation = row["mutation"];
   if (!(bytes instanceof Uint8Array) || typeof mutation !== "string") fail("invalid_work_state");
-  const raw: unknown = JSON.parse(mutation);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(mutation) as unknown;
+  } catch {
+    fail("invalid_work_state");
+  }
   if (!raw || typeof raw !== "object") fail("invalid_work_state");
   const history = readQueueHistory(Buffer.concat([prefix, bytes]), base);
   const intent =
@@ -447,29 +461,39 @@ export function pendingWork(
   return { intent, history };
 }
 
-/** Verify a committed intent against the exact queue and prefix before allowing the extended log codec. */
-export function permitsControlAppend(
+/** Validate the exact pending intent against the live, named queue before log I/O. */
+export function checkQueuedAppend(
   db: DatabaseSync,
   path: string,
   scope: StoreIdentity & LogBudgets,
   anchor: EventLogAnchor,
   prefix: Buffer,
   bytes: Buffer,
-): boolean {
+): Result<void, "invalid_commit" | "queue_read_failed"> {
   try {
-    if (db.isTransaction || !activeQueueMatches(db, path)) return false;
+    if (db.isTransaction || !activeQueueMatches(db, path)) return err("invalid_commit");
     const valid = queueSnapshot(db, () => {
       const base = readBoundary(db, scope);
-      if (base.queueFormat === undefined || json(base.anchor) !== json(anchor)) return false;
+      if (json(base.anchor) !== json(anchor)) return false;
       const before = readQueueHistory(prefix, base);
       verifyBoundary(base, before);
-      verifiedControlDigest(db, before);
+      verifyNotionReceipts(db, before);
+      if (base.queueFormat !== undefined) verifiedControlDigest(db, before);
       const pending = pendingWork(db, base, prefix, before, scope);
-      return pending !== null && bytes.equals(pending.intent.bytes);
+      if (!pending || !bytes.equals(pending.intent.bytes)) return false;
+      // Version 2 uses this additional check only for a receipt-bound initial draft.
+      const event = pending.history.events.at(-1);
+      return base.queueFormat !== undefined || isNotionCreation(event);
     });
-    return valid && activeQueueMatches(db, path);
-  } catch {
-    return false;
+    return valid && activeQueueMatches(db, path) ? ok(undefined) : err("invalid_commit");
+  } catch (cause) {
+    if (cause instanceof InitializationError && cause.code === "queue_read_failed")
+      return err(cause.code);
+    return err(
+      cause instanceof InitializationError || cause instanceof StoreInitializationDbError
+        ? "invalid_commit"
+        : "queue_read_failed",
+    );
   }
 }
 
@@ -554,6 +578,8 @@ export function resolveWorkIntent(
       if (intent.claim) insertClaim(db, intent.claim, history);
       if (intent.receipt) {
         insertReceipt(db, intent.receipt);
+        if (isNotionCreation(last))
+          verifyNotionReceipt(last, receiptForWork(db, history.projectId, last.payload.workId));
         confirmReceipts(db);
       }
       const updated = db

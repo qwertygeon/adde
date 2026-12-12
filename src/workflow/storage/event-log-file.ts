@@ -4,7 +4,7 @@ import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { intentReadLimit, permitsControlAppend } from "./work-intent.js";
+import { intentReadLimit, checkQueuedAppend } from "./work-intent.js";
 import { errCode } from "../../shared/errors.js";
 import { isSafeSegment, projectPaths, vaultPaths } from "../../shared/paths.js";
 import {
@@ -15,7 +15,7 @@ import {
   type ProjectId,
   type Result,
 } from "../domain/index.js";
-import type { EventReadMode } from "./event-codec.js";
+import { isNotionCreation, type EventReadMode } from "./event-codec.js";
 import { scanEventLog, type VerifiedEventCommit } from "./event-log.js";
 import {
   acquireStoreWriterLease,
@@ -280,9 +280,10 @@ function readMode(
 ): Result<EventReadMode, "invalid_commit" | "queue_read_failed"> {
   if (!queue) return ok("ordinary");
   // Select the syntax for the initial scan. Before changing the file,
-  // permitsControlAppend also verifies the store, the format and the exact intent.
+  // checkQueuedAppend also verifies the store, the format and the exact intent.
   try {
     const version = queue.prepare("PRAGMA main.user_version").get()?.["user_version"];
+    if (version === 2 || version === 2n) return ok("ordinary");
     if (version === 3 || version === 3n) return ok("with_cancellations");
     if (version === 4 || version === 4n) return ok("with_refusals");
     return err("invalid_commit");
@@ -309,6 +310,7 @@ async function appendToDisk(
   const commits = completeCommits(bytes, options.projectId, mode);
   const next = commits?.[0];
   if (commits?.length !== 1 || !next) return err("invalid_commit");
+  if (!controlQueue && next.events.some(isNotionCreation)) return err("invalid_commit");
   const initializing = next.events.some((event) => event.type === "store_set_initialized");
   if (base === null ? !matchesStoreSet(next, options.storeSetId) : initializing) {
     return err("store_set_mismatch");
@@ -377,12 +379,18 @@ async function appendToDisk(
       return err("append_limit");
 
     if (!sameSnapshot(before, await checkNamedLog(context, file))) return err("base_mismatch");
-    if (
-      controlQueue !== undefined &&
-      (!base ||
-        !permitsControlAppend(controlQueue, context.queuePath, options, base, prefix, bytes))
-    )
-      return err("invalid_commit");
+    if (controlQueue !== undefined) {
+      if (!base) return err("invalid_commit");
+      const allowed = checkQueuedAppend(
+        controlQueue,
+        context.queuePath,
+        options,
+        base,
+        prefix,
+        bytes,
+      );
+      if (!allowed.ok) return allowed;
+    }
     progress.phase = "writing";
     if (retainedTail < tail.length) {
       if (io.truncate) await io.truncate(file, end);

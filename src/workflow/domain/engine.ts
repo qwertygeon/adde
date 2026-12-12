@@ -24,6 +24,7 @@ import {
 } from "./events.js";
 import { evolveCommit } from "./evolve.js";
 import { decideTaskCommand } from "./task-decide.js";
+import { isNotionDraft, type NotionDraft } from "./notion-submission.js";
 import { decideCreateWork, decideWorkCommand } from "./work-decide.js";
 import {
   decideDependencyCascadeRound,
@@ -366,6 +367,12 @@ export function createWork(deps: DomainDeps, received: CreateWorkCommand): Comma
     return sealOutcome(invalidInput());
   }
   return sealOutcome(createWorkOn(deps, withCanonicalNow(copied.value)));
+}
+
+/** A daemon-verified submission cannot be reconstructed from external command fields. */
+export function createNotionWork(deps: DomainDeps, request: NotionDraft): CommandOutcome {
+  if (!isNotionDraft(request)) return sealOutcome(invalidInput());
+  return sealOutcome(createWorkOn(deps, request));
 }
 
 function createWorkOn(deps: DomainDeps, command: CreateWorkCommand): CommandOutcome {

@@ -3,6 +3,7 @@
  * 파생 Work 상태 이벤트는 여기서 만들지 않는다(엔진이 커밋 파이프라인에서 붙인다).
  */
 import type { WorkAggregate } from "./aggregate.js";
+import { isNotionDraft } from "./notion-submission.js";
 import { nextEntityId } from "./ids.js";
 import type { CreateWorkCommand, WorkCommand } from "./commands.js";
 import type { DecidedEvent } from "./events.js";
@@ -45,7 +46,7 @@ export function decideCreateWork(deps: DomainDeps, command: CreateWorkCommand): 
   if (command.source.kind === "definition_occurrence") {
     return rejected(rejectInvalidInput("definition_occurrence_by_materialization_only"));
   }
-  if (!isCommandWorkSource(command.source))
+  if (!isCommandWorkSource(command.source) && !isNotionDraft(command))
     return rejected(rejectInvalidInput("work_source_malformed"));
   const workId = nextEntityId(deps.ids, "work");
   const correlationId = command.correlationId ?? workId;

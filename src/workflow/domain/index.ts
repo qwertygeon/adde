@@ -31,7 +31,15 @@ export { evaluateTime, isActivationSatisfied, routeAttemptOutcome } from "./task
 export type * from "./work-decide.js";
 export type * from "./cascade.js";
 export type * from "./engine.js";
-export { createWork, executeCommand } from "./engine.js";
+export { createWork, createNotionWork, executeCommand } from "./engine.js";
+export {
+  notionDraft,
+  notionReceiptId,
+  NOTION_DRAFT_TITLE,
+  notionDraftObjective,
+  matchesNotionEvidence,
+  type NotionDraft,
+} from "./notion-submission.js";
 export { isEngineCommit } from "./entry/seal.js";
 export * from "./signals.js";
 export * from "./fold.js";

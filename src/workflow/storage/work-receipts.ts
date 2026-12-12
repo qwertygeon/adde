@@ -1,13 +1,17 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync, SQLInputValue, SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import type { ProjectId } from "../domain/index.js";
-import { fail } from "./store-files.js";
+import { matchesNotionEvidence, notionReceiptId, type ProjectId } from "../domain/index.js";
+import { isNotionCreation, type StoredWorkflowEvent } from "./event-codec.js";
+import { verifiedDraft, type ObservedSubmission } from "./notion-input.js";
+import type { WorkHistory } from "./work-history.js";
+import { fail, InitializationError } from "./store-files.js";
 import {
   checkedProjectId,
   MAX_SUBMISSION_EVIDENCE_BYTES,
   MAX_SUBMISSION_ID_BYTES,
   MAX_SUBMISSION_INSTRUCTION_BYTES,
+  parseOrigin,
   parseReceipt,
   parseSubmission,
   sameReceipt,
@@ -160,7 +164,12 @@ function originValues(origin: SubmissionOrigin): readonly SQLInputValue[] {
 }
 
 function readOne(db: DatabaseSync, sql: string, ...params: SQLInputValue[]): Row | undefined {
-  const rows = db.prepare(`${sql} LIMIT 2`).all(...params);
+  let rows: Row[];
+  try {
+    rows = db.prepare(`${sql} LIMIT 2`).all(...params);
+  } catch {
+    fail("queue_read_failed");
+  }
   if (rows.length > 1) fail("invalid_work_state");
   return rows[0];
 }
@@ -168,13 +177,14 @@ function readOne(db: DatabaseSync, sql: string, ...params: SQLInputValue[]): Row
 function withReceiptRows<T>(operation: () => T): T {
   try {
     return operation();
-  } catch {
+  } catch (cause) {
+    if (cause instanceof InitializationError && cause.code === "queue_read_failed") throw cause;
     // SQLite and corrupt data errors must not disclose submitted content or receipts.
     return fail("invalid_work_state");
   }
 }
 
-/** A receipt always belongs to the original managed-note creation. */
+/** The generic note path can recover only its original document. */
 export function receiptDocumentId(source: unknown): string | null {
   return typeof source === "object" &&
     source !== null &&
@@ -203,21 +213,63 @@ export function receiptForWork(
   });
 }
 
+/** Every Notion draft must resolve to its original, project-local receipt. */
+export function verifyNotionReceipt(
+  event: Extract<StoredWorkflowEvent, { type: "work_created" }>,
+  receipt: SubmissionReceipt | null,
+): void {
+  if (!isNotionCreation(event)) return;
+  const { source } = event.payload;
+  if (
+    !receipt ||
+    receipt.workId !== event.workId ||
+    receipt.commitId !== event.commit.id ||
+    receipt.projectId !== event.projectId ||
+    receipt.receivedAt !== event.occurredAt ||
+    receipt.submittedAt > receipt.receivedAt ||
+    notionReceiptId(receipt.projectId, receipt) !== source.receiptId ||
+    !matchesNotionEvidence(receipt)
+  )
+    fail("store_set_diverged");
+}
+
+export function verifyNotionReceipts(db: DatabaseSync, history: WorkHistory): void {
+  for (const event of history.events) {
+    if (isNotionCreation(event)) {
+      verifyNotionReceipt(event, receiptForWork(db, history.projectId, event.payload.workId));
+    }
+  }
+}
+
 function samePage(a: SubmissionOrigin, b: SubmissionOrigin): boolean {
   return a.sourceId === b.sourceId && a.pageId === b.pageId && a.kind === b.kind;
 }
 
-function sameOrigin(a: SubmissionOrigin, b: SubmissionOrigin): boolean {
+function sameAttribution(a: SubmissionOrigin, b: SubmissionOrigin): boolean {
   return (
     samePage(a, b) &&
     a.workspaceId === b.workspaceId &&
     a.inboxId === b.inboxId &&
-    a.submitterId === b.submitterId &&
-    a.evidence === b.evidence
+    a.submitterId === b.submitterId
   );
 }
 
-function findMatch(db: DatabaseSync, projectId: ProjectId, input: WorkSubmission): SubmissionMatch {
+function sameOrigin(a: SubmissionOrigin, b: SubmissionOrigin) {
+  return sameAttribution(a, b) && a.evidence === b.evidence;
+}
+
+// A note supplies no authoritative provider evidence. Its own stable fields
+// still identify the previous row, whether it was a receipt or an alias.
+function sameObservedRow(a: SubmissionOrigin, b: SubmissionOrigin) {
+  return sameAttribution(a, b) && a.submittedAt === b.submittedAt;
+}
+
+function findMatch(
+  db: DatabaseSync,
+  projectId: ProjectId,
+  input: SubmissionOrigin,
+  matches = sameOrigin,
+): SubmissionMatch {
   const receiptRow = readOne(
     db,
     `${RECEIPT_SELECT} WHERE project_id = ? AND submission_id = ?`,
@@ -235,7 +287,7 @@ function findMatch(db: DatabaseSync, projectId: ProjectId, input: WorkSubmission
   if (receiptRow && aliasRow) fail("invalid_work_state");
   if (receiptRow) {
     const receipt = parseReceipt(receiptRow);
-    return { kind: sameOrigin(receipt, input) ? "exact" : "conflict", receipt };
+    return { kind: matches(receipt, input) ? "exact" : "conflict", receipt };
   }
   if (aliasRow) {
     const alias = storedOrigin(aliasRow);
@@ -243,7 +295,7 @@ function findMatch(db: DatabaseSync, projectId: ProjectId, input: WorkSubmission
     if (typeof workId !== "string") fail("invalid_work_state");
     const receipt = receiptForWork(db, projectId, workId);
     if (!receipt || !samePage(alias, receipt)) fail("invalid_work_state");
-    return { kind: sameOrigin(alias, input) ? "exact" : "conflict", receipt };
+    return { kind: matches(alias, input) ? "exact" : "conflict", receipt };
   }
   const page = readOne(
     db,
@@ -256,20 +308,156 @@ function findMatch(db: DatabaseSync, projectId: ProjectId, input: WorkSubmission
   return page ? { kind: "alias", receipt: parseReceipt(page) } : { kind: "new" };
 }
 
+// The note and its generic aliases predate authenticated Notion intake. Their
+// evidence is opaque, even if it happens to spell a current provider assertion.
+// Use a distinct storage key outside the external ID alphabet. The unabridged
+// ID stays in the evidence and the queue digest covers both representations.
+function verifiedAliasKey(id: string): string {
+  return "\u001fnotion-link-v1:" + createHash("sha256").update(id).digest("hex");
+}
+
+function verifiedAlias(
+  db: DatabaseSync,
+  projectId: ProjectId,
+  data: SubmissionOrigin,
+): KnownSubmission | undefined {
+  const row = readOne(
+    db,
+    `SELECT work_id AS workId, ${ORIGIN_SELECT}
+    FROM work_submission_aliases WHERE project_id = ? AND submission_id = ?`,
+    projectId,
+    verifiedAliasKey(data.submissionId),
+  );
+  if (!row) return;
+  const workId = row["workId"],
+    raw = row["evidence"];
+  if (typeof workId !== "string" || typeof raw !== "string") fail("invalid_work_state");
+  const proof: unknown = JSON.parse(raw);
+  if (
+    !Array.isArray(proof) ||
+    proof.length !== 3 ||
+    proof[0] !== data.submissionId ||
+    proof[1] !== workId ||
+    JSON.stringify(proof) !== raw
+  )
+    fail("invalid_work_state");
+  const origin = storedOrigin({
+    ...row,
+    submissionId: data.submissionId,
+    evidence: proof[2] as unknown,
+  });
+  const receipt = receiptForWork(db, projectId, workId);
+  if (
+    !receipt ||
+    !samePage(origin, receipt) ||
+    origin.workspaceId !== receipt.workspaceId ||
+    origin.inboxId !== receipt.inboxId
+  )
+    fail("invalid_work_state");
+  return {
+    kind:
+      sameOrigin(origin, data) && origin.submittedAt === data.submittedAt ? "exact" : "conflict",
+    receipt,
+  };
+}
+
+/** An existing note can own the target, but cannot establish that Notion was checked. */
+function observedMatch(
+  db: DatabaseSync,
+  history: WorkHistory,
+  row: ObservedSubmission,
+): SubmissionMatch {
+  const data = parseOrigin(row.origin);
+  const { projectId } = history;
+  const link = verifiedAlias(db, projectId, data);
+  const found = link ?? findMatch(db, projectId, data, sameObservedRow);
+  if (found.kind === "new") return found;
+  const { receipt } = found;
+  const work = history.works.get(receipt.workId);
+  if (!work || work.creationId !== receipt.commitId) fail("store_set_diverged");
+  const source = work.aggregate.work.source;
+  if (source.kind !== "notion_submission" && receiptDocumentId(source) === null)
+    fail("store_set_diverged");
+  if (link) return link;
+  if (
+    found.kind === "conflict" ||
+    !samePage(receipt, data) ||
+    receipt.workspaceId !== data.workspaceId ||
+    receipt.inboxId !== data.inboxId
+  )
+    return { kind: "conflict", receipt };
+  if (receipt.submissionId === data.submissionId) {
+    if (source.kind === "notion_submission")
+      return { kind: sameOrigin(receipt, data) ? "exact" : "conflict", receipt };
+    if (receipt.instructionVersion !== row.version || receipt.fingerprint !== row.fingerprint)
+      return { kind: "conflict", receipt };
+  }
+  return { kind: "alias", receipt };
+}
+
+/** Runs entirely in the caller's queue transaction after the store and log checks. */
+export function matchOrigin(
+  db: DatabaseSync,
+  history: WorkHistory,
+  row: ObservedSubmission,
+): SubmissionMatch {
+  return withReceiptRows(() => observedMatch(db, history, row));
+}
+
+export function recordNotionLink(
+  db: DatabaseSync,
+  history: WorkHistory,
+  row: ObservedSubmission,
+  verified: WorkSubmission,
+  expected: SubmissionReceipt,
+) {
+  const { projectId } = history;
+  if (verifiedDraft(verified, row)?.projectId !== projectId) fail("invalid_submission");
+  const match = matchOrigin(db, history, row);
+  if (!db.isTransaction || match.kind !== "alias" || !sameReceipt(match.receipt, expected))
+    fail("invalid_work_state");
+  const evidence = JSON.stringify([verified.submissionId, expected.workId, verified.evidence]);
+  const storage = { ...verified, submissionId: verifiedAliasKey(verified.submissionId), evidence };
+  withReceiptRows(() => {
+    insertOrigin(db, projectId, expected.workId, storage, "alias");
+    if (observedMatch(db, history, row).kind !== "exact") fail("invalid_work_state");
+  });
+}
+
 export function matchSubmission(
   db: DatabaseSync,
   projectId: ProjectId,
   input: WorkSubmission,
 ): SubmissionMatch {
   const data = parseSubmission(input);
-  return withReceiptRows(() => findMatch(db, checkedProjectId(projectId), data));
+  const id = checkedProjectId(projectId);
+  const found = withReceiptRows(() => findMatch(db, id, data));
+  const confirmed = withReceiptRows(() => verifiedAlias(db, id, data));
+  if (confirmed) {
+    // Preserve prior note outcomes without allowing new writes to an authenticated alias.
+    if (found.kind === "new" || confirmed.receipt.workId !== found.receipt.workId)
+      fail("invalid_submission");
+    if (
+      found.kind !== "exact" &&
+      !(
+        found.kind === "conflict" &&
+        withReceiptRows(() => recordedConflict(db, id, data, found.receipt))
+      )
+    )
+      fail("invalid_submission");
+  }
+  return found;
 }
 
 /** Insert the first receipt inside the caller's queue transaction. */
 export function insertReceipt(db: DatabaseSync, input: SubmissionReceipt): void {
   const receipt = parseReceipt(input);
   withReceiptRows(() => {
-    if (!db.isTransaction || findMatch(db, receipt.projectId, receipt).kind !== "new")
+    if (
+      !db.isTransaction ||
+      verifiedAlias(db, receipt.projectId, receipt) ||
+      findMatch(db, receipt.projectId, receipt).kind !== "new"
+    )
       fail("invalid_work_state");
     const result = db
       .prepare(
@@ -294,7 +482,7 @@ export function insertReceipt(db: DatabaseSync, input: SubmissionReceipt): void 
 function recordedConflict(
   db: DatabaseSync,
   projectId: ProjectId,
-  input: WorkSubmission,
+  input: SubmissionOrigin,
   receipt: SubmissionReceipt,
 ): boolean {
   const row = readOne(
@@ -328,7 +516,53 @@ export function recordSubmission(
   match: KnownSubmission,
   allowAppend = true,
 ): "known" | "stale" | "recorded" {
-  const data = parseSubmission(input);
+  return recordKnownOrigin(db, projectId, parseSubmission(input), match, allowAppend);
+}
+
+/** A registered row with a conflicting binding never supplies a replacement snapshot. */
+export function recordConflict(
+  db: DatabaseSync,
+  history: WorkHistory,
+  row: ObservedSubmission,
+  match: KnownSubmission,
+) {
+  const { projectId } = history;
+  const data = parseOrigin(row.origin);
+  if (!db.isTransaction || match.kind !== "conflict") fail("invalid_submission");
+  return withReceiptRows(() => {
+    const current = observedMatch(db, history, row);
+    if (current.kind !== "conflict" || !sameReceipt(match.receipt, current.receipt))
+      fail("invalid_work_state");
+    if (recordedConflict(db, projectId, data, match.receipt)) return "known";
+    insertOrigin(db, projectId, match.receipt.workId, data, "conflict");
+    return "recorded";
+  });
+}
+
+function insertOrigin(
+  db: DatabaseSync,
+  projectId: ProjectId,
+  workId: string,
+  data: SubmissionOrigin,
+  kind: "alias" | "conflict",
+) {
+  const insert =
+    kind === "conflict"
+      ? `INSERT INTO work_submission_conflicts
+      (project_id, work_id, ${ORIGIN_COLUMNS}) VALUES (?, ?, ${ORIGIN_PARAMETERS})`
+      : `INSERT INTO work_submission_aliases
+      (project_id, work_id, ${ORIGIN_COLUMNS}) VALUES (?, ?, ${ORIGIN_PARAMETERS})`;
+  if (db.prepare(insert).run(projectId, workId, ...originValues(data)).changes !== 1)
+    fail("invalid_work_state");
+}
+
+function recordKnownOrigin(
+  db: DatabaseSync,
+  projectId: ProjectId,
+  data: SubmissionOrigin,
+  match: KnownSubmission,
+  allowAppend: boolean,
+): "known" | "stale" | "recorded" {
   const expected = parseReceipt(match.receipt);
   return withReceiptRows(() => {
     if (!db.isTransaction) fail("invalid_work_state");
@@ -341,14 +575,8 @@ export function recordSubmission(
     if (current.kind === "conflict" && recordedConflict(db, projectId, data, current.receipt))
       return "known";
     if (!allowAppend) return "stale";
-    const insert =
-      current.kind === "conflict"
-        ? `INSERT INTO work_submission_conflicts
-        (project_id, work_id, ${ORIGIN_COLUMNS}) VALUES (?, ?, ${ORIGIN_PARAMETERS})`
-        : `INSERT INTO work_submission_aliases
-        (project_id, work_id, ${ORIGIN_COLUMNS}) VALUES (?, ?, ${ORIGIN_PARAMETERS})`;
-    const result = db.prepare(insert).run(projectId, current.receipt.workId, ...originValues(data));
-    if (result.changes !== 1) fail("invalid_work_state");
+    if (verifiedAlias(db, projectId, data)) fail("invalid_work_state");
+    insertOrigin(db, projectId, current.receipt.workId, data, current.kind);
     return "recorded";
   });
 }

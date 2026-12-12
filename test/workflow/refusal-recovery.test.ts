@@ -4,6 +4,7 @@ import {
   lookupCancellation,
   inspectCancellationClaim,
 } from "../../src/workflow/storage/cancellation-history.js";
+import { claimCancellation } from "../../src/workflow/storage/control-claim.js";
 import { controlDigest, writeControlDigest } from "../../src/workflow/storage/control-receipts.js";
 import { withinTransaction } from "../../src/workflow/storage/store-schema.js";
 import { withEventLogWriter } from "../../src/workflow/storage/event-log-file.js";
@@ -17,7 +18,7 @@ import {
   refusalFixture,
   stages,
 } from "./helpers/control-refusal.js";
-import { database, projectId, storeSetId } from "./helpers/control-store.js";
+import { database, projectId, storeSetId, sqlite } from "./helpers/control-store.js";
 import { migrate, preflight } from "./helpers/refusal-migration.js";
 import { mustOk } from "./domain/helpers/fixtures.js";
 
@@ -38,6 +39,42 @@ describe("recovering a refusal before execution", () => {
     expect(mustOk(await s.restart()).kind).toBe("discarded");
     expect(mustOk(await s.find("declined"))).toBeNull();
     expect(mustOk(await s.claim("declined"))).toMatchObject({ kind: "accepted" });
+  });
+  it("reports a failed queue read during the last check before appending", async (t) => {
+    const s = await refusalFixture(t);
+    const before = await readFile(s.log);
+    let injected = false;
+    class Interrupted extends sqlite.DatabaseSync {
+      private checking = false;
+      private prepared = false;
+      override location(name?: string) {
+        const found = super.location(name);
+        if (this.prepared && name === "main" && found === s.queue) this.checking = true;
+        return found;
+      }
+      override prepare(sql: string) {
+        if (sql.includes("INSERT INTO main.commit_intents")) this.prepared = true;
+        if (this.checking && sql === "PRAGMA main.user_version") {
+          injected = true;
+          throw new Error("fixture read failed");
+        }
+        return super.prepare(sql);
+      }
+    }
+    const result = await claimCancellation(
+      { DatabaseSync: Interrupted },
+      s.options,
+      s.settings,
+      "first",
+      s.body,
+    );
+    expect(injected).toBe(true);
+    expect(result).toStrictEqual({ ok: false, error: "queue_read_failed" });
+    expect(await readFile(s.log)).toEqual(before);
+    expect(s.counts()).toEqual(rows(0, 0, 1));
+    expect(mustOk(await s.restart()).kind).toBe("discarded");
+    expect(mustOk(await s.find())).toBeNull();
+    expect(mustOk(await s.claim())).toMatchObject({ kind: "accepted" });
   });
   it.for(stages)("recovers only complete log records across %s", async (stage, t) => {
     const s = await refusalFixture(t);

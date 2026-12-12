@@ -7,6 +7,9 @@ import {
 import { parseJsonTokens, type IntegerTokens } from "../strict-json.js";
 import {
   canonicalJson,
+  NOTION_DRAFT_TITLE,
+  notionDraftObjective,
+  parseContentHash,
   err,
   ok,
   parseActorRef,
@@ -73,7 +76,7 @@ const CREATE_KEYS = [
 ];
 const ACTOR_KEYS = ["kind", "id", "sid", "surface", "address", "provider", "externalId"];
 const COMMIT_KEYS = ["id", "index", "count"];
-const SOURCE_KEYS = ["kind", "documentId", "causingTaskId"];
+const SOURCE_KEYS = ["kind", "documentId", "causingTaskId", "receiptId"];
 
 function ordinarySource(
   value: unknown,
@@ -86,10 +89,27 @@ function ordinarySource(
   if (kind === "markdown" && size === 2 && typeof input["documentId"] === "string") {
     return { kind, documentId: input["documentId"] };
   }
+  if (kind === "notion_submission" && size === 2) {
+    const receiptId = input["receiptId"];
+    if (typeof receiptId === "string" && parseContentHash(receiptId).ok) return { kind, receiptId };
+  }
   if (kind === "spawn" && size === 2) {
     const causingTaskId = entity("task", input["causingTaskId"]);
     if (causingTaskId) return { kind, causingTaskId };
   }
+}
+
+type NotionCreation = Extract<DomainEvent, { type: "work_created" }> & {
+  readonly payload: { readonly source: Extract<WorkSource, { kind: "notion_submission" }> };
+};
+
+export function isNotionCreation(
+  event: StoredWorkflowEvent | DomainEvent | undefined,
+): event is NotionCreation {
+  return (
+    event?.type === "work_created" &&
+    ordinarySource(event.payload.source)?.kind === "notion_submission"
+  );
 }
 
 export type EventReadMode = "ordinary" | "with_cancellations" | "with_refusals";
@@ -213,6 +233,14 @@ export function validateEvent(
     typeof payload["title"] !== "string" ||
     typeof payload["objective"] !== "string" ||
     !source ||
+    (source.kind === "notion_submission" &&
+      (count !== 1 ||
+        workId !== correlationId ||
+        actorSource.value !== "adde_self" ||
+        common.actor !== undefined ||
+        common.causationId !== undefined ||
+        payload["title"] !== NOTION_DRAFT_TITLE ||
+        payload["objective"] !== notionDraftObjective(source.receiptId))) ||
     !exactInteger(rawPayload, "completionPolicyVersion", policyVersion, tokens) ||
     policyVersion !== 1
   ) {

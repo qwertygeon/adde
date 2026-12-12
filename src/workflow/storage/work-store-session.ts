@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { err, ok, type Result } from "../domain/index.js";
+import { isNotionCreation } from "./event-codec.js";
 import type { CancellationSnapshot } from "./cancellation-history.js";
 import type { SqliteModule } from "../sqlite.js";
 import {
@@ -48,6 +49,7 @@ import {
 import { workQueueInfo } from "./work-queue.js";
 import { requireCurrentStores } from "./store-migration.js";
 import { verifiedControlDigest } from "./control-receipts.js";
+import { verifyNotionReceipts } from "./work-receipts.js";
 import { readQueueHistory, type WorkHistory } from "./work-history.js";
 import {
   holdWorkIntent,
@@ -204,6 +206,7 @@ async function session<T>(
         const history = readQueueHistory(prefix, base);
         if (base.queueFormat !== undefined) verifiedControlDigest(db, history);
         verifyBoundary(base, history);
+        verifyNotionReceipts(db, history);
         const pending = pendingWork(db, base, prefix, history, options);
         const tail = log.bytes.subarray(prefix.length);
         if (!tail.equals(pending?.intent.bytes.subarray(0, tail.length) ?? Buffer.alloc(0))) {
@@ -255,7 +258,9 @@ async function session<T>(
           let kind: Publication["kind"] = "ready";
           let anchor = base.anchor;
           if (intent) {
-            const controlQueue = base.queueFormat !== undefined ? db : undefined;
+            const last = next.events.at(-1);
+            const notion = isNotionCreation(last);
+            const controlQueue = base.queueFormat !== undefined || notion ? db : undefined;
             const result =
               mode === "startup"
                 ? await writer.recoverOrdinaryCommit(intent.bytes, base.anchor, controlQueue)

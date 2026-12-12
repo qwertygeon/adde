@@ -1,6 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { ProjectId } from "../domain/index.js";
-import { CONTROL_QUEUE_VERSION, requireControlSchema } from "./control-schema.js";
+import {
+  CONTROL_QUEUE_VERSION,
+  REFUSAL_QUEUE_VERSION,
+  requireControlSchema,
+} from "./control-schema.js";
 import { fail } from "./store-files.js";
 import { readControlMigrations } from "./store-migration-records.js";
 import { schemaVersion, statement, withinTransaction } from "./store-schema.js";
@@ -16,35 +20,33 @@ export function queueSnapshot<T>(db: DatabaseSync, read: () => T): T {
 
 /** Version detection alone never authorizes accessing a queue. */
 export function hasControlVersion(db: DatabaseSync): boolean {
-  return (
-    statement(db, "PRAGMA main.user_version").get()?.["user_version"] ===
-    BigInt(CONTROL_QUEUE_VERSION)
-  );
+  const version = statement(db, "PRAGMA main.user_version").get()?.["user_version"];
+  return version === BigInt(CONTROL_QUEUE_VERSION) || version === BigInt(REFUSAL_QUEUE_VERSION);
 }
 
-/** The current initializer always starts at v2. A work queue at v3 must have been upgraded. */
-export function requireControlMigration(
-  db: DatabaseSync,
-  scope: Scope,
-  access: "work" | "migration",
-) {
-  requireControlSchema(db);
+export type QueueAccess = "work" | "migration" | "backup";
+
+/** Only explicitly opened migration snapshots can have a DELETE journal. */
+export function requireControlMigration(db: DatabaseSync, scope: Scope, access: QueueAccess) {
+  const format = requireControlSchema(db, access === "backup" ? "delete" : "wal");
   if (db.prepare("PRAGMA main.encoding").get()?.["encoding"] !== "UTF-8")
     fail("unsupported_schema");
-  const ledger = readControlMigrations(db, scope.projectId, scope.storeSetId, access);
+  const ledger = readControlMigrations(
+    db,
+    scope.projectId,
+    scope.storeSetId,
+    format,
+    access === "migration" ? "migration" : "work",
+  );
   if (!ledger.control) fail("migration_failed");
-  return { ...ledger, control: ledger.control };
+  return { ...ledger, format, control: ledger.control };
 }
 
 /** Control rows are checked with the queue cursor. Restore history is not yet writable. */
-export function workQueueVersion(
-  db: DatabaseSync,
-  scope: Scope,
-  access: "work" | "migration" = "work",
-): 0 | 1 | 2 | 3 {
+export function workQueueInfo(db: DatabaseSync, scope: Scope, access: QueueAccess = "work") {
   return queueSnapshot(db, () => {
-    if (!hasControlVersion(db)) return schemaVersion(db, "queue");
-    requireControlMigration(db, scope, access);
+    if (!hasControlVersion(db)) return { version: schemaVersion(db, "queue"), ledger: null };
+    const ledger = requireControlMigration(db, scope, access);
     if (
       db
         .prepare(
@@ -55,6 +57,6 @@ export function workQueueVersion(
       db.prepare("SELECT 1 FROM main.control_keys WHERE restore_key_id IS NOT NULL LIMIT 1").get()
     )
       fail("startup_required");
-    return CONTROL_QUEUE_VERSION;
+    return { version: ledger.format, ledger };
   });
 }

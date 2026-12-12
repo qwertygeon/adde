@@ -126,13 +126,17 @@ export function readHistory(
 
 export function readQueueHistory(
   bytes: Uint8Array,
-  base: { readonly projectId: ProjectId; readonly storeSetId: string; readonly queueFormat?: 3 },
+  base: {
+    readonly projectId: ProjectId;
+    readonly storeSetId: string;
+    readonly queueFormat?: 3 | 4;
+  },
 ) {
   return readHistory(
     bytes,
     base.projectId,
     base.storeSetId,
-    base.queueFormat === 3 ? "queue" : "ordinary",
+    base.queueFormat !== undefined ? "queue" : "ordinary",
   );
 }
 

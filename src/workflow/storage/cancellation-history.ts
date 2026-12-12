@@ -50,7 +50,7 @@ function readEvidence(scope: Scope, snapshot: CancellationSnapshot): Evidence {
     prefix,
     projectId,
     storeSetId,
-    boundary.queueFormat === 3 ? "queue" : "with_cancellations",
+    boundary.queueFormat !== undefined ? "queue" : "with_cancellations",
   );
   verifyBoundary(boundary, history);
   return { projectId, storeSetId, ...history.cancellations };

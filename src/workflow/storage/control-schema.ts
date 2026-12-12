@@ -67,15 +67,44 @@ export const CONTROL_QUEUE_SCHEMA = Object.freeze({
   ) STRICT`,
 });
 
-export function requireControlSchema(db: DatabaseSync): void {
+export const REFUSAL_QUEUE_VERSION = 4;
+export type ControlFormat = typeof CONTROL_QUEUE_VERSION | typeof REFUSAL_QUEUE_VERSION;
+export const REFUSAL_QUEUE_SCHEMA = Object.freeze({
+  ...CONTROL_QUEUE_SCHEMA,
+  schema_migrations: CONTROL_QUEUE_SCHEMA.schema_migrations.replace(
+    "AND to_version = 3))",
+    "AND to_version = 3) OR (role = 'queue' AND from_version = 3 AND to_version = 4))",
+  ),
+  control_submissions: CONTROL_QUEUE_SCHEMA.control_submissions.replace(
+    "IN ('original','replay')",
+    "IN ('original','replay','refused')",
+  ),
+});
+
+export function requireControlSchema(
+  db: DatabaseSync,
+  journal: "wal" | "delete" = "wal",
+): ControlFormat {
+  const version = statement(db, "PRAGMA main.user_version").get()?.["user_version"];
   if (
     !db.isTransaction ||
-    statement(db, "PRAGMA main.user_version").get()?.["user_version"] !==
-      BigInt(CONTROL_QUEUE_VERSION) ||
+    (version !== BigInt(CONTROL_QUEUE_VERSION) && version !== BigInt(REFUSAL_QUEUE_VERSION)) ||
     statement(db, "PRAGMA main.application_id").get()?.["application_id"] !==
       BigInt(LEGACY_SCHEMAS.queue.applicationId) ||
-    db.prepare("PRAGMA main.journal_mode").get()?.["journal_mode"] !== "wal"
+    db.prepare("PRAGMA main.journal_mode").get()?.["journal_mode"] !== journal
   )
     fail("unsupported_schema");
-  requireSchemaObjects(db, CONTROL_QUEUE_SCHEMA);
+  const refusal = version === BigInt(REFUSAL_QUEUE_VERSION);
+  requireSchemaObjects(db, refusal ? REFUSAL_QUEUE_SCHEMA : CONTROL_QUEUE_SCHEMA);
+  // Preflight and history readers skip the delivery digest. Keep unsupported
+  // submission kinds out of those paths as well.
+  if (
+    db
+      .prepare(
+        "SELECT 1 FROM main.control_submissions WHERE kind IS NULL OR kind NOT IN ('original','replay') LIMIT 1",
+      )
+      .get()
+  )
+    fail("unsupported_schema");
+  return refusal ? REFUSAL_QUEUE_VERSION : CONTROL_QUEUE_VERSION;
 }

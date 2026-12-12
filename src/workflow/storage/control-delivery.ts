@@ -136,7 +136,7 @@ export async function startCancellationStore(
     scope,
     "read",
     async (store) => {
-      if (store.base.queueFormat !== 3) return err("control_queue_required");
+      if (store.base.queueFormat === undefined) return err("control_queue_required");
       await store.check();
       requireQueue(store.queue, store.base, null);
       // The validated history bounds the row count. Do not scan for orphaned files
@@ -185,7 +185,7 @@ async function withDelivery<T>(
   action: (store: WorkSession, delivery: Delivery) => Promise<Outcome<T>>,
 ): Promise<Outcome<T>> {
   return withPublication<T | null, DeliveryError>(sqlite, options, mode, async (store) => {
-    if (store.base.queueFormat !== 3) return err("control_queue_required");
+    if (store.base.queueFormat === undefined) return err("control_queue_required");
     const delivery = await resolve(store, submissionId);
     if (!delivery) return ok(null);
     return action(store, delivery);

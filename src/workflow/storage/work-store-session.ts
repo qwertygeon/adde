@@ -40,7 +40,12 @@ import {
   guardMigrationFiles,
   type QueueUpgrade,
 } from "./control-migration.js";
-import { workQueueVersion } from "./work-queue.js";
+import {
+  CONTROL_QUEUE_VERSION,
+  REFUSAL_QUEUE_VERSION,
+  type ControlFormat,
+} from "./control-schema.js";
+import { workQueueInfo } from "./work-queue.js";
 import { requireCurrentStores } from "./store-migration.js";
 import { verifiedControlDigest } from "./control-receipts.js";
 import { readQueueHistory, type WorkHistory } from "./work-history.js";
@@ -103,8 +108,8 @@ async function startStore(context: Context): Promise<void> {
   const { sqlite, options, paths, writer, queue, projection } = context;
   if (!queue.identity) fail("store_not_initialized");
   const initial = await withDatabase(sqlite, paths, queue, true, (db) => {
-    const version = workQueueVersion(db, options);
-    if (version === 3) return false;
+    const { version } = workQueueInfo(db, options);
+    if (version === 3 || version === 4) return false;
     if (version !== 2) return true;
     const meta = one(db, "SELECT last_append_end AS end FROM main.queue_meta");
     return (
@@ -139,6 +144,7 @@ async function session<T>(
   context: Context,
   mode: "startup" | "write" | "read" | "upgrade" | "confirm",
   action: (store: WorkSession) => Promise<T>,
+  target?: ControlFormat,
 ): Promise<T> {
   const { sqlite, paths, writer, queue, options } = context;
   if (mode === "startup") await startStore(context);
@@ -165,6 +171,15 @@ async function session<T>(
     storeSetId: options.storeSetId,
     maxSegmentBytes: options.maxReadSegmentBytes ?? options.maxSegmentBytes,
   });
+  if (migrating) {
+    const format = control?.format ?? 2;
+    if (
+      !target ||
+      (format !== target &&
+        (mode === "confirm" || format !== target - 1 || control?.status === "planned"))
+    )
+      fail("migration_failed");
+  }
   const checkFiles =
     migrationFiles ??
     (control ? guardMigrationFiles(paths, await observeDatabase(paths, paths.queue)) : undefined);
@@ -172,7 +187,7 @@ async function session<T>(
   if (!log) fail("store_set_diverged");
   const readOnly =
     mode === "read" ||
-    (mode === "upgrade" && control !== null) ||
+    (mode === "upgrade" && control?.format === target) ||
     (mode === "confirm" && control?.status !== "planned");
   await checkFiles?.();
   return withDatabase(
@@ -183,10 +198,11 @@ async function session<T>(
     async (db, checkQueue) => {
       const { base, prefix, history, pending } = withinTransaction(db, "BEGIN", () => {
         const base = readBoundary(db, options, controlQueue);
+        if (base.queueFormat !== control?.format) fail("store_set_diverged");
         const prefix = log.bytes.subarray(0, base.anchor.end);
         verifyAnchor(prefix, log.identity, base.anchor);
         const history = readQueueHistory(prefix, base);
-        if (base.queueFormat === 3) verifiedControlDigest(db, history);
+        if (base.queueFormat !== undefined) verifiedControlDigest(db, history);
         verifyBoundary(base, history);
         const pending = pendingWork(db, base, prefix, history, options);
         const tail = log.bytes.subarray(prefix.length);
@@ -220,7 +236,7 @@ async function session<T>(
       };
       await check();
       if (!readOnly && !migrating) {
-        if (base.queueFormat === 3) configureDurability(db, "queue");
+        if (base.queueFormat !== undefined) configureDurability(db, "queue");
         else configureInitializationDb(db, "queue");
       }
       return action({
@@ -239,7 +255,7 @@ async function session<T>(
           let kind: Publication["kind"] = "ready";
           let anchor = base.anchor;
           if (intent) {
-            const controlQueue = base.queueFormat === 3 ? db : undefined;
+            const controlQueue = base.queueFormat !== undefined ? db : undefined;
             const result =
               mode === "startup"
                 ? await writer.recoverOrdinaryCommit(intent.bytes, base.anchor, controlQueue)
@@ -444,26 +460,53 @@ export async function withControlStore<T>(
     options,
     mode,
     async (store) => {
-      if (store.base.queueFormat !== 3) return err("control_queue_required");
+      if (store.base.queueFormat === undefined) return err("control_queue_required");
       return action(store);
     },
     io,
   );
 }
 
-/** Explicit startup only, after ordinary recovery. Reopen the queue before releasing the lease. */
-export function upgradeControlQueue(
+/** Reopen the upgraded queue under the same writer lease before activation. */
+function migrateControlQueue(
   sqlite: SqliteModule,
   input: WorkStoreOptions,
+  target: ControlFormat,
   io?: EventLogFileIo,
 ): Promise<Result<QueueUpgrade, StoreInitializationError>> {
   return withWorkLease(
     sqlite,
     input,
     async (context) => {
-      const expected = await session(context, "upgrade", (store) => upgradeQueue(context, store));
-      return session(context, "confirm", (store) => verifyUpgradedQueue(context, store, expected));
+      const expected = await session(
+        context,
+        "upgrade",
+        (store) => upgradeQueue(context, store, target),
+        target,
+      );
+      return session(
+        context,
+        "confirm",
+        (store) => verifyUpgradedQueue(context, store, expected),
+        target,
+      );
     },
     io,
   );
+}
+
+export function upgradeControlQueue(
+  sqlite: SqliteModule,
+  input: WorkStoreOptions,
+  io?: EventLogFileIo,
+) {
+  return migrateControlQueue(sqlite, input, CONTROL_QUEUE_VERSION, io);
+}
+
+export function upgradeRefusalQueue(
+  sqlite: SqliteModule,
+  input: WorkStoreOptions,
+  io?: EventLogFileIo,
+) {
+  return migrateControlQueue(sqlite, input, REFUSAL_QUEUE_VERSION, io);
 }

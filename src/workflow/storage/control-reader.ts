@@ -15,7 +15,7 @@ import {
 import { parseUtcInstant, type ProjectId } from "../domain/index.js";
 import type { SqliteModule } from "../sqlite.js";
 import { controlKeyPath, KEY_BYTES, readControlKey } from "./control-key-file.js";
-import { requireControlSchema } from "./control-schema.js";
+import { requireControlSchema, type ControlFormat } from "./control-schema.js";
 import {
   checkDatabase,
   observeDatabase,
@@ -77,6 +77,29 @@ function lifetime(row: Readonly<Record<string, unknown>>) {
   return { issuedAt, revokedAt, restoreKeyId };
 }
 
+/** Migration must validate issue and revocation evidence without opening any key files. */
+export function* controlKeyLifetimes(db: DatabaseSync) {
+  const rows = statement(
+    db,
+    `SELECT ${LIFETIME},
+    CASE WHEN octet_length(key_id) BETWEEN 1 AND 64 THEN key_id END AS key_id,
+    CASE WHEN octet_length(last_verified_at)=24 THEN last_verified_at
+         WHEN last_verified_at IS NOT NULL THEN 1 END AS verified
+    FROM main.control_keys ORDER BY key_id`,
+  );
+  for (const row of rows.iterate(REASON_CONTENT)) {
+    const { issuedAt, revokedAt } = lifetime(row);
+    const id = row["key_id"];
+    const verified = row["verified"] === null ? null : instant(row["verified"]);
+    if (
+      !isControlKeyId(id) ||
+      (verified !== null && (verified < issuedAt || (revokedAt !== null && verified > revokedAt)))
+    )
+      throw new QueueMismatch();
+    yield { id, verified, revoked: revokedAt !== null };
+  }
+}
+
 function keyRecord(db: DatabaseSync, root: PhysicalDirectory, keyId: string) {
   const row = one(
     db,
@@ -113,9 +136,10 @@ function readBoundary(
   root: PhysicalDirectory,
   projectId: ProjectId,
   storeSetId: string,
+  format: ControlFormat,
 ): RestoreBoundary | null {
   try {
-    readControlMigrations(db, projectId, storeSetId);
+    readControlMigrations(db, projectId, storeSetId, format);
   } catch (cause) {
     if (cause instanceof InitializationError && cause.code === "migration_failed")
       throw new QueueMismatch();
@@ -242,9 +266,9 @@ export function verifyInClaim(
     throw new QueueMismatch();
   const prepared = prepareControlRequest(bytes, { ...input, mode: "ordinary" });
   if (prepared.kind !== "prepared") return prepared;
-  requireControlSchema(db);
+  const format = requireControlSchema(db);
   const { projectId } = prepared;
-  const restore = readBoundary(db, paths.directory, projectId, input.storeSetId);
+  const restore = readBoundary(db, paths.directory, projectId, input.storeSetId, format);
   if (restore !== null) throw new QueueMismatch();
   const secret = Buffer.alloc(KEY_BYTES);
   try {
@@ -328,9 +352,9 @@ export async function verifyStoredControlRequest(
       check();
       if (db.location("main") !== paths.queue || db.isTransaction) throw new QueueMismatch();
       return withinTransaction(db, "BEGIN", () => {
-        requireControlSchema(db);
+        const format = requireControlSchema(db);
         check();
-        const restore = readBoundary(db, directory, projectId, storeSetId);
+        const restore = readBoundary(db, directory, projectId, storeSetId, format);
         if (
           expected === null
             ? restore !== null

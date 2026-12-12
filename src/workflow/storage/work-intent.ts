@@ -12,7 +12,7 @@ import type { EventLogAnchor } from "./event-log-file.js";
 import { activeQueueMatches, fail } from "./store-files.js";
 import type { InitializationLogFailure } from "./store-init-sqlite.js";
 import { one, verifyWriteSettings, withinTransaction } from "./store-schema.js";
-import { queueSnapshot, workQueueVersion } from "./work-queue.js";
+import { queueSnapshot, workQueueInfo, type QueueAccess } from "./work-queue.js";
 import { readQueueHistory, type WorkHistory } from "./work-history.js";
 import {
   bindControlIntent,
@@ -40,7 +40,7 @@ interface StoreIdentity {
 
 export interface HistoryBoundary extends StoreIdentity {
   // Omitted on version 2 so that existing intents keep their exact serialized preconditions.
-  readonly queueFormat?: 3;
+  readonly queueFormat?: 3 | 4;
   readonly anchor: EventLogAnchor;
   readonly position: number;
   readonly eventId: string;
@@ -83,36 +83,40 @@ function json(input: unknown): string {
 export function readBoundary(
   db: DatabaseSync,
   requested: StoreIdentity,
-  access: "work" | "migration" = "work",
+  access: QueueAccess = "work",
 ): WorkBoundary {
+  return readQueueState(db, requested, access).base;
+}
+
+/** A migration compares the exact ledger checked in the same snapshot as the cursor. */
+export function readQueueState(db: DatabaseSync, requested: StoreIdentity, access: QueueAccess) {
   return queueSnapshot(db, () => {
-    const boundary = readSnapshotBoundary(db, requested, access);
-    const controlSha256 = boundary.queueFormat === 3 ? verifiedControlDigest(db) : null;
+    const { boundary, ledger } = readSnapshotBoundary(db, requested, access);
+    const controlSha256 = boundary.queueFormat !== undefined ? verifiedControlDigest(db) : null;
     const receiptSha256 = receiptDigest(db);
     if (
       receiptSha256 !==
       one(db, "SELECT receipt_sha256 FROM main.queue_meta WHERE singleton=1")?.["receipt_sha256"]
     )
       fail("store_set_diverged");
-    return { ...boundary, receiptSha256, ...(controlSha256 !== null && { controlSha256 }) };
+    return {
+      base: { ...boundary, receiptSha256, ...(controlSha256 !== null && { controlSha256 }) },
+      ledger,
+    };
   });
 }
 
 /** The confirmed cursor is independent of later intents and transient delivery evidence. */
 export function readHistoryBoundary(db: DatabaseSync, requested: StoreIdentity): HistoryBoundary {
   return queueSnapshot(db, () => {
-    const boundary = readSnapshotBoundary(db, requested, "work");
-    if (boundary.queueFormat !== 3) fail("startup_required");
+    const { boundary } = readSnapshotBoundary(db, requested, "work");
+    if (boundary.queueFormat === undefined) fail("startup_required");
     return boundary;
   });
 }
 
-function readSnapshotBoundary(
-  db: DatabaseSync,
-  requested: StoreIdentity,
-  access: "work" | "migration",
-): HistoryBoundary {
-  const version = workQueueVersion(db, requested, access);
+function readSnapshotBoundary(db: DatabaseSync, requested: StoreIdentity, access: QueueAccess) {
+  const { version, ledger } = workQueueInfo(db, requested, access);
   if (version < 2) fail("startup_required");
   if (
     version === 2 &&
@@ -162,14 +166,15 @@ function readSnapshotBoundary(
     fail("store_set_diverged");
   const commitId = parseEntityId("commit", id);
   if (!commitId.ok || !parseEntityId("event", event).ok) fail("store_set_diverged");
-  return {
+  const boundary: HistoryBoundary = {
     projectId: requested.projectId,
     storeSetId: requested.storeSetId,
-    ...(version === 3 && { queueFormat: version }),
+    ...((version === 3 || version === 4) && { queueFormat: version }),
     eventId: event,
     position: Number(position),
     anchor: { lastCommitId: commitId.value, end: Number(end), sha256, identity },
   };
+  return { boundary, ledger };
 }
 
 export function verifyBoundary(base: HistoryBoundary, history: WorkHistory): void {
@@ -200,7 +205,7 @@ export function prepareClaimIntent(
   const change = history.commits.at(-1);
   const event = change?.events[0];
   if (
-    base.queueFormat !== 3 ||
+    base.queueFormat === undefined ||
     !change ||
     change.start !== base.anchor.end ||
     change.end - change.start !== bytes.length ||
@@ -241,7 +246,7 @@ export function prepareSettlementIntent(
   const change = history.commits.at(-1);
   const event = change?.events[0];
   if (
-    base.queueFormat !== 3 ||
+    base.queueFormat === undefined ||
     !change ||
     change.start !== base.anchor.end ||
     change.end - change.start !== bytes.length ||
@@ -454,7 +459,7 @@ export function permitsControlAppend(
     if (db.isTransaction || !activeQueueMatches(db, path)) return false;
     const valid = queueSnapshot(db, () => {
       const base = readBoundary(db, scope);
-      if (base.queueFormat !== 3 || json(base.anchor) !== json(anchor)) return false;
+      if (base.queueFormat === undefined || json(base.anchor) !== json(anchor)) return false;
       const before = readQueueHistory(prefix, base);
       verifyBoundary(base, before);
       verifiedControlDigest(db, before);

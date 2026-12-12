@@ -5,6 +5,9 @@ import {
   CONTROL_META_COLUMNS,
   CONTROL_QUEUE_SCHEMA,
   CONTROL_QUEUE_VERSION,
+  REFUSAL_QUEUE_VERSION,
+  REFUSAL_QUEUE_SCHEMA,
+  type ControlFormat,
 } from "./control-schema.js";
 import {
   fail,
@@ -23,9 +26,10 @@ import {
   verifyWriteSettings,
   withinTransaction,
 } from "./store-schema.js";
-import { readHistory } from "./work-history.js";
-import { readBoundary, verifyBoundary, type WorkBoundary } from "./work-intent.js";
-import { requireControlMigration } from "./work-queue.js";
+import { verifiedControlDigest } from "./control-receipts.js";
+import { extendSubmissions, keyDigest, requireRetainedControl } from "./refusal-migration.js";
+import { readQueueHistory } from "./work-history.js";
+import { readQueueState, verifyBoundary, type WorkBoundary } from "./work-intent.js";
 import { requireRetainedReceipts } from "./work-receipts.js";
 import type { WorkSession } from "./work-store-session.js";
 
@@ -35,17 +39,23 @@ interface MigrationContext {
   readonly queue: DatabaseFile;
 }
 
-export type QueueUpgrade = { readonly kind: "upgraded" | "current"; readonly version: 3 };
+export type QueueUpgrade = {
+  readonly kind: "upgraded" | "current";
+  readonly version: ControlFormat;
+};
 
 interface QueueState {
   readonly base: WorkBoundary;
   readonly prior: ReturnType<typeof readMigrations>;
   readonly control: MigrationRecord | null;
+  readonly refusal: MigrationRecord | null;
+  readonly keys: string | null;
 }
 
 interface ExpectedUpgrade {
   readonly kind: QueueUpgrade["kind"];
   readonly state: QueueState;
+  readonly target: ControlFormat;
 }
 
 /** Pin existing auxiliaries while their connections are in use. A close can remove them. */
@@ -79,21 +89,26 @@ function readState(db: DatabaseSync, store: WorkSession, backup = false): QueueS
   )
     fail("migration_failed");
   checkMigrationIntegrity(db);
-  const base = readBoundary(db, store.options, "migration");
-  if (base.queueFormat === 3) {
-    if (backup) fail("migration_failed");
-    const { control, ...prior } = requireControlMigration(db, base, "migration");
-    return { base, prior, control };
+  const access = backup ? "backup" : "migration";
+  const { base, ledger } = readQueueState(db, store.options, access);
+  if (ledger) {
+    const { control, refusal, queue, projection } = ledger;
+    return { base, prior: { queue, projection }, control, refusal, keys: keyDigest(db) };
   }
   const prior = readMigrations(db, "queue", store.options);
-  return { base, prior, control: null };
+  return { base, prior, control: null, refusal: null, keys: null };
+}
+
+function proofSlot(target: ControlFormat) {
+  return target === CONTROL_QUEUE_VERSION ? "control" : "refusal";
 }
 
 function checkFinal(db: DatabaseSync, store: WorkSession, expected: ExpectedUpgrade) {
   same(readState(db, store), expected.state);
   if (
+    expected.target === CONTROL_QUEUE_VERSION &&
     (expected.kind === "upgraded" || expected.state.control?.status === "planned") &&
-    db.prepare("SELECT 1 FROM main.control_keys LIMIT 1").get()
+    expected.state.keys !== null
   )
     fail("migration_failed");
 }
@@ -102,7 +117,7 @@ const LEDGER_COLUMNS = `role, from_version, to_version, project_id, store_set_id
   backup_name, backup_sha256, migrated_at, status`;
 
 // queue_meta is the parent of commit_intents. Keep it and the receipt tables in place.
-function extendSchema(db: DatabaseSync, control: MigrationRecord) {
+function extendControl(db: DatabaseSync) {
   const tables = CONTROL_QUEUE_SCHEMA;
   for (const ddl of [
     tables.control_keys,
@@ -114,6 +129,12 @@ function extendSchema(db: DatabaseSync, control: MigrationRecord) {
   ])
     db.exec(ddl);
   for (const column of CONTROL_META_COLUMNS) db.exec(`ALTER TABLE queue_meta ADD COLUMN ${column}`);
+}
+
+function extendSchema(db: DatabaseSync, control: MigrationRecord, target: ControlFormat) {
+  const tables = target === CONTROL_QUEUE_VERSION ? CONTROL_QUEUE_SCHEMA : REFUSAL_QUEUE_SCHEMA;
+  if (target === REFUSAL_QUEUE_VERSION) extendSubmissions(db);
+  else extendControl(db);
   db.exec("ALTER TABLE schema_migrations RENAME TO prior_migrations");
   db.exec(tables.schema_migrations);
   db.exec(
@@ -122,28 +143,37 @@ function extendSchema(db: DatabaseSync, control: MigrationRecord) {
   db.exec("DROP TABLE prior_migrations");
   db.prepare(
     `INSERT INTO schema_migrations (${LEDGER_COLUMNS})
-      VALUES ('queue',2,3,?,?,?,?,?,'planned')`,
+      VALUES ('queue',?,?,?,?,?,?,?,'planned')`,
   ).run(
+    target - 1,
+    target,
     control.projectId,
     control.storeSetId,
     control.backup.name,
     control.backup.sha256,
     control.migratedAt,
   );
-  db.exec(`PRAGMA main.user_version = ${CONTROL_QUEUE_VERSION}`);
+  db.exec(`PRAGMA main.user_version = ${target}`);
 }
 
 /** Caller holds the log writer and has matched the ordinary queue, projection and log. */
 export async function upgradeQueue(
   context: MigrationContext,
   store: WorkSession,
+  target: ControlFormat,
 ): Promise<ExpectedUpgrade> {
   const db = store.queue;
   try {
     const before = withinTransaction(db, "BEGIN", () => readState(db, store));
     same(before.base, store.base);
     await store.check();
-    if (before.control) return { kind: "current", state: before };
+    const slot = proofSlot(target);
+    if (before[slot]) {
+      if (before.base.queueFormat !== target) fail("migration_failed");
+      return { kind: "current", state: before, target };
+    }
+    if ((before.base.queueFormat ?? 2) !== target - 1 || before.control?.status === "planned")
+      fail("migration_failed");
     const snapshot = await createMigrationBackup(
       context.sqlite,
       context.paths,
@@ -163,10 +193,11 @@ export async function upgradeQueue(
     };
     const expected: ExpectedUpgrade = {
       kind: "upgraded",
+      target,
       state: {
-        base: { ...before.base, queueFormat: CONTROL_QUEUE_VERSION },
-        prior: before.prior,
-        control,
+        ...before,
+        base: { ...before.base, queueFormat: target },
+        [slot]: control,
       },
     };
     configureDurability(db, "queue");
@@ -175,7 +206,7 @@ export async function upgradeQueue(
     verifyWriteSettings(db, "queue");
     withinTransaction(db, "BEGIN IMMEDIATE", () => {
       same(readState(db, store), before);
-      extendSchema(db, control);
+      extendSchema(db, control, target);
       checkFinal(db, store, expected);
     });
     await store.check();
@@ -192,33 +223,43 @@ export async function verifyUpgradedQueue(
   store: WorkSession,
   expected: ExpectedUpgrade,
 ): Promise<QueueUpgrade> {
-  const { state, kind } = expected;
-  if (!state.control) fail("migration_failed");
+  const { state, kind, target } = expected;
+  const slot = proofSlot(target);
+  const proof = state[slot];
+  if (!proof || state.base.queueFormat !== target) fail("migration_failed");
   try {
     same(store.base, state.base);
     const snapshot = await reopenMigrationBackup(
       context.sqlite,
       context.paths.directory,
       "queue",
-      state.control.backup,
+      proof.backup,
       (copy) =>
         withinTransaction(copy, "BEGIN", () => {
           const old = readState(copy, store, true);
+          if ((old.base.queueFormat ?? 2) !== target - 1) fail("migration_failed");
           same(old.prior, state.prior);
+          if (target === REFUSAL_QUEUE_VERSION) same(old.control, state.control);
           const prefix = store.prefix.subarray(0, old.base.anchor.end);
           verifyAnchor(prefix, store.base.anchor.identity, old.base.anchor);
-          verifyBoundary(old.base, readHistory(prefix, old.base.projectId, old.base.storeSetId));
+          const history = readQueueHistory(prefix, old.base);
+          verifyBoundary(old.base, history);
+          if (old.base.queueFormat !== undefined) verifiedControlDigest(copy, history);
           withinTransaction(store.queue, "BEGIN", () => {
             checkFinal(store.queue, store, expected);
             requireRetainedReceipts(copy, store.queue);
+            if (target === REFUSAL_QUEUE_VERSION) requireRetainedControl(copy, store.queue);
           });
           return old;
         }),
     );
-    if (state.control.status === "planned") {
-      // The physical upgrade is durable. Only a fresh connection can make it available.
-      same({ ...snapshot.state.base, queueFormat: CONTROL_QUEUE_VERSION }, state.base);
-      const applied: MigrationRecord = { ...state.control, status: "applied" };
+    if (proof.status === "planned") {
+      // No ordinary mutation can precede activation on the fresh connection.
+      same(
+        { ...snapshot.state, base: { ...snapshot.state.base, queueFormat: target }, [slot]: proof },
+        state,
+      );
+      const applied: MigrationRecord = { ...proof, status: "applied" };
       const db = store.queue;
       configureDurability(db, "queue");
       await snapshot.check();
@@ -228,16 +269,16 @@ export async function verifyUpgradedQueue(
         checkFinal(db, store, expected);
         const result = db
           .prepare(
-            "UPDATE schema_migrations SET status='applied' WHERE role='queue' AND from_version=2 AND status='planned'",
+            "UPDATE schema_migrations SET status='applied' WHERE role='queue' AND from_version=? AND status='planned'",
           )
-          .run();
+          .run(target - 1);
         if (result.changes !== 1) fail("migration_failed");
-        checkFinal(db, store, { kind: "upgraded", state: { ...state, control: applied } });
+        checkFinal(db, store, { target, kind: "upgraded", state: { ...state, [slot]: applied } });
       });
     }
     await snapshot.check();
     await store.check();
-    return { kind, version: CONTROL_QUEUE_VERSION };
+    return { kind, version: target };
   } catch {
     fail("migration_failed");
   }

@@ -62,7 +62,7 @@ export async function requireCurrentStores(
       readonly controlQueue?: "work" | "migration";
       readonly beforeClose?: () => Promise<void>;
     },
-): Promise<MigrationRecord | null> {
+): Promise<{ format: 3 | 4; status: MigrationRecord["status"] } | null> {
   async function read(role: InitializationDbRole) {
     const file = input[role];
     if (file.identity === null) return null;
@@ -97,7 +97,7 @@ export async function requireCurrentStores(
             if (record && record.storeSetId !== null && record.storeSetId !== input.storeSetId)
               fail("migration_failed");
           }
-          return { ...records, control: null };
+          return { ...records, control: null, refusal: null };
         }),
       input.beforeClose,
     );
@@ -106,7 +106,8 @@ export async function requireCurrentStores(
   const projection = await read("projection");
   // Rebuilding a projection does not reproduce technical metadata. Any surviving proof must match.
   if (projection?.projection) checkEqual(projection.projection, queue?.projection);
-  return queue?.control ?? null;
+  if (!queue?.control) return null;
+  return { format: queue.format, status: (queue.refusal ?? queue.control).status };
 }
 
 export function checkMigrationIntegrity(db: DatabaseSync): void {

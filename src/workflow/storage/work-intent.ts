@@ -10,13 +10,8 @@ import {
 import type { EventLogAnchor } from "./event-log-file.js";
 import { fail } from "./store-files.js";
 import type { InitializationLogFailure } from "./store-init-sqlite.js";
-import {
-  one,
-  schemaVersion,
-  SCHEMA_VERSION,
-  verifyWriteSettings,
-  withinTransaction,
-} from "./store-schema.js";
+import { one, verifyWriteSettings, withinTransaction } from "./store-schema.js";
+import { queueSnapshot, workQueueVersion } from "./work-queue.js";
 import { readHistory, type WorkHistory } from "./work-history.js";
 import {
   insertReceipt,
@@ -34,6 +29,8 @@ interface StoreIdentity {
 }
 
 export interface WorkBoundary extends StoreIdentity {
+  // Omitted on version 2 so that existing intents keep their exact serialized preconditions.
+  readonly queueFormat?: 3;
   readonly anchor: EventLogAnchor;
   readonly receiptSha256: string | null;
   readonly position: number;
@@ -67,9 +64,23 @@ function json(input: unknown): string {
   return result.value;
 }
 
-export function readBoundary(db: DatabaseSync, requested: StoreIdentity): WorkBoundary {
-  if (schemaVersion(db, "queue") !== SCHEMA_VERSION) fail("startup_required");
+export function readBoundary(
+  db: DatabaseSync,
+  requested: StoreIdentity,
+  access: "work" | "migration" = "work",
+): WorkBoundary {
+  return queueSnapshot(db, () => readSnapshotBoundary(db, requested, access));
+}
+
+function readSnapshotBoundary(
+  db: DatabaseSync,
+  requested: StoreIdentity,
+  access: "work" | "migration",
+): WorkBoundary {
+  const version = workQueueVersion(db, requested, access);
+  if (version < 2) fail("startup_required");
   if (
+    version === 2 &&
     db
       .prepare(
         `SELECT 1 FROM schema_migrations WHERE status <> 'applied' OR project_id <> ?
@@ -121,6 +132,7 @@ export function readBoundary(db: DatabaseSync, requested: StoreIdentity): WorkBo
   return {
     projectId: requested.projectId,
     storeSetId: requested.storeSetId,
+    ...(version === 3 && { queueFormat: version }),
     eventId: event,
     receiptSha256,
     position: Number(position),

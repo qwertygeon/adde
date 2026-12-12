@@ -70,7 +70,7 @@ function readLedger(
       typeof migratedAt !== "string" ||
       !parseUtcInstant(migratedAt).ok ||
       (status !== "applied" &&
-        (status !== "planned" || role !== "queue" || migrationRole !== "projection"))
+        (status !== "planned" || role !== "queue" || (!control && migrationRole !== "projection")))
     ) {
       fail("migration_failed");
     }
@@ -97,7 +97,12 @@ export function readMigrations(
 }
 
 /** Format 3 may be fresh. An upgraded queue must retain every earlier proof. */
-export function readControlMigrations(db: DatabaseSync, projectId: ProjectId, storeSetId: string) {
+export function readControlMigrations(
+  db: DatabaseSync,
+  projectId: ProjectId,
+  storeSetId: string,
+  access: "work" | "migration" = "work",
+) {
   const records = readLedger(
     db,
     "queue",
@@ -112,7 +117,7 @@ export function readControlMigrations(db: DatabaseSync, projectId: ProjectId, st
   for (const record of Object.values(records)) {
     if (
       record &&
-      (record.status !== "applied" ||
+      ((record.status !== "applied" && !(record === records.control && access === "migration")) ||
         (record.storeSetId !== null && record.storeSetId !== storeSetId))
     )
       fail("migration_failed");

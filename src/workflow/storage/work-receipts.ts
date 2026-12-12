@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync, SQLInputValue, SQLOutputValue } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import type { ProjectId } from "../domain/index.js";
 import { fail } from "./store-files.js";
 import {
@@ -108,6 +109,39 @@ export function receiptDigest(db: DatabaseSync): string | null {
     }
   }
   return any ? hash.digest("hex") : null;
+}
+
+/** Compare the bytes of all immutable fields, in key order, without loading the entire database. */
+export function requireRetainedReceipts(previous: DatabaseSync, current: DatabaseSync): void {
+  if (!previous.isTransaction || !current.isTransaction) fail("migration_failed");
+  const origin = `project_id, work_id, ${ORIGIN_COLUMNS}`;
+  const key = "project_id, submission_id";
+  for (const [table, columns, order] of [
+    [
+      "work_receipts",
+      `${origin}, commit_id, instruction_version, instruction, fingerprint, result_slot`,
+      key,
+    ],
+    ["work_submission_aliases", origin, key],
+    ["work_submission_conflicts", origin, CONFLICT_IDENTITY],
+  ] as const) {
+    const fields = columns
+      .split(",")
+      .map((name) => `CAST(${name.trim()} AS BLOB)`)
+      .join(", ");
+    const sql = `SELECT ${fields} FROM main.${table} ORDER BY ${order}`;
+    const live = current.prepare(sql).iterate();
+    try {
+      for (const row of previous.prepare(sql).iterate()) {
+        // A later insert can precede any older key. Each old row must occur once, unchanged.
+        let found = live.next();
+        while (!found.done && !isDeepStrictEqual(found.value, row)) found = live.next();
+        if (found.done) fail("migration_failed");
+      }
+    } finally {
+      live.return?.();
+    }
+  }
 }
 
 function originValues(origin: SubmissionOrigin): readonly SQLInputValue[] {

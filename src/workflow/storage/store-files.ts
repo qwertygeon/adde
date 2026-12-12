@@ -218,6 +218,7 @@ export async function withDatabase<T>(
   expected: DatabaseFile,
   readOnly: boolean,
   work: (db: DatabaseSync, check: () => Promise<void>) => T | Promise<T>,
+  beforeClose?: () => Promise<void>,
 ): Promise<T> {
   await checkDatabase(paths, expected);
   const file =
@@ -234,6 +235,7 @@ export async function withDatabase<T>(
     await check();
     const result = await work(db, check);
     await check();
+    if (beforeClose) await beforeClose();
     succeeded = true;
     return result;
   } finally {

@@ -12,6 +12,7 @@ import {
   fail,
   inspectDatabase,
   observePaths,
+  observeDatabase,
   run,
   value,
   withDatabase,
@@ -27,10 +28,18 @@ import {
 } from "./store-initialization.js";
 import {
   configureInitializationDb,
+  configureDurability,
   one,
   schemaVersion,
   withinTransaction,
 } from "./store-schema.js";
+import {
+  upgradeQueue,
+  verifyUpgradedQueue,
+  guardMigrationFiles,
+  type QueueUpgrade,
+} from "./control-migration.js";
+import { workQueueVersion } from "./work-queue.js";
 import { requireCurrentStores } from "./store-migration.js";
 import { readHistory, type WorkHistory } from "./work-history.js";
 import {
@@ -80,7 +89,9 @@ async function startStore(context: Context): Promise<void> {
   const { sqlite, options, paths, writer, queue, projection } = context;
   if (!queue.identity) fail("store_not_initialized");
   const initial = await withDatabase(sqlite, paths, queue, true, (db) => {
-    if (schemaVersion(db, "queue") !== 2) return true;
+    const version = workQueueVersion(db, options);
+    if (version === 3) return false;
+    if (version !== 2) return true;
     const meta = one(db, "SELECT last_append_end AS end FROM queue_meta");
     return (
       !meta ||
@@ -112,7 +123,7 @@ async function startStore(context: Context): Promise<void> {
 
 async function session<T>(
   context: Context,
-  mode: "startup" | "write" | "read",
+  mode: "startup" | "write" | "read" | "upgrade" | "confirm",
   action: (store: WorkSession) => Promise<T>,
 ): Promise<T> {
   const { sqlite, paths, writer, queue, options } = context;
@@ -120,7 +131,18 @@ async function session<T>(
   if (queue.identity === null) fail("store_not_initialized");
   const projection =
     mode === "startup" ? await inspectDatabase(paths, paths.projection) : context.projection;
-  await requireCurrentStores({
+  const migrating = mode === "upgrade" || mode === "confirm";
+  const checkFiles = migrating
+    ? guardMigrationFiles(
+        paths,
+        await observeDatabase(paths, paths.queue),
+        await observeDatabase(paths, paths.projection),
+      )
+    : undefined;
+  const controlQueue = migrating ? "migration" : "work";
+  const control = await requireCurrentStores({
+    controlQueue,
+    ...(checkFiles && { beforeClose: checkFiles }),
     sqlite,
     paths,
     queue,
@@ -131,114 +153,133 @@ async function session<T>(
   });
   const log = value(await writer.inspectFirstSegment());
   if (!log) fail("store_set_diverged");
-  return withDatabase(sqlite, paths, queue, mode === "read", async (db, checkQueue) => {
-    const { base, prefix, history, pending } = withinTransaction(db, "BEGIN", () => {
-      const base = readBoundary(db, options);
-      const prefix = log.bytes.subarray(0, base.anchor.end);
-      verifyAnchor(prefix, log.identity, base.anchor);
-      const history = readHistory(prefix, options.projectId, options.storeSetId);
-      verifyBoundary(base, history);
-      const pending = pendingWork(db, base, prefix, history, options.maxSegmentBytes);
-      const tail = log.bytes.subarray(prefix.length);
-      if (!tail.equals(pending?.intent.bytes.subarray(0, tail.length) ?? Buffer.alloc(0))) {
-        fail("store_set_diverged");
-      }
-      if (mode !== "startup" && pending) fail("pending_commit");
-      return { base, prefix, history, pending };
-    });
-    const visible =
-      pending && log.bytes.length === prefix.length + pending.intent.bytes.length
-        ? pending.history
-        : history;
-    const position =
-      projection.identity === null
-        ? -1
-        : await withDatabase(sqlite, paths, projection, true, (db) =>
-            projectionPosition(db, visible),
-          );
-    if (mode !== "startup" && position !== base.position) fail("startup_required");
-    const check = async () => {
-      await checkQueue();
-      await checkDatabase(paths, projection);
-      await verifyUnchangedLog(writer, log);
-    };
-    await check();
-    if (mode !== "read") configureInitializationDb(db, "queue");
-    return action({
-      options,
-      queue: db,
-      base,
-      prefix,
-      history,
-      pending,
-      check,
-      publish: async (intent, next) => {
-        if (mode === "read") fail("invalid_work_state");
-        await check();
-        requireQueue(db, base, intent);
-        let kind: Publication["kind"] = "ready";
-        let anchor = base.anchor;
-        if (intent) {
-          const result =
-            mode === "startup"
-              ? await writer.recoverOrdinaryCommit(intent.bytes, base.anchor)
-              : await writer.appendPrepared(intent.bytes, base.anchor);
-          if (!result.ok) {
-            const failure =
-              result.error === "sync_failed"
-                ? "log_unflushable"
-                : result.error === "append_uncertain"
-                  ? "log_io_uncertain"
-                  : null;
-            if (!failure)
-              fail(result.error === "base_mismatch" ? "store_set_diverged" : result.error);
-            try {
-              await checkQueue();
-              value(await writer.checkScope());
-              holdWorkIntent(db, intent, failure);
-            } catch {
-              console.warn("workflow_work_log_hold_failed");
-            }
-            fail(failure);
-          }
-          const observation = result.value;
-          kind = "kind" in observation ? observation.kind : "completed";
-          anchor = "anchor" in observation ? observation.anchor : observation;
+  const readOnly =
+    mode === "read" ||
+    (mode === "upgrade" && control !== null) ||
+    (mode === "confirm" && control?.status !== "planned");
+  await checkFiles?.();
+  return withDatabase(
+    sqlite,
+    paths,
+    queue,
+    readOnly,
+    async (db, checkQueue) => {
+      const { base, prefix, history, pending } = withinTransaction(db, "BEGIN", () => {
+        const base = readBoundary(db, options, controlQueue);
+        const prefix = log.bytes.subarray(0, base.anchor.end);
+        verifyAnchor(prefix, log.identity, base.anchor);
+        const history = readHistory(prefix, options.projectId, options.storeSetId);
+        verifyBoundary(base, history);
+        const pending = pendingWork(db, base, prefix, history, options.maxSegmentBytes);
+        const tail = log.bytes.subarray(prefix.length);
+        if (!tail.equals(pending?.intent.bytes.subarray(0, tail.length) ?? Buffer.alloc(0))) {
+          fail("store_set_diverged");
         }
-        const applied = intent !== null && kind === "completed";
-        const confirmed = applied ? next : history;
-        const bytes = applied ? Buffer.concat([prefix, intent.bytes]) : prefix;
-        verifyAnchor(bytes, log.identity, anchor);
-        const verify = async () => {
-          await checkQueue();
-          await verifyUnchangedLog(writer, { bytes, identity: log.identity });
+        if (mode !== "startup" && pending) fail("pending_commit");
+        return { base, prefix, history, pending };
+      });
+      const visible =
+        pending && log.bytes.length === prefix.length + pending.intent.bytes.length
+          ? pending.history
+          : history;
+      const position =
+        projection.identity === null
+          ? -1
+          : await withDatabase(
+              sqlite,
+              paths,
+              projection,
+              true,
+              (db) => projectionPosition(db, visible),
+              checkFiles,
+            );
+      if (mode !== "startup" && position !== base.position) fail("startup_required");
+      const check = async () => {
+        await checkFiles?.();
+        await checkQueue();
+        await checkDatabase(paths, projection);
+        await verifyUnchangedLog(writer, log);
+      };
+      await check();
+      if (!readOnly && !migrating) {
+        if (base.queueFormat === 3) configureDurability(db, "queue");
+        else configureInitializationDb(db, "queue");
+      }
+      return action({
+        options,
+        queue: db,
+        base,
+        prefix,
+        history,
+        pending,
+        check,
+        publish: async (intent, next) => {
+          if (readOnly || migrating) fail("invalid_work_state");
+          await check();
           requireQueue(db, base, intent);
-        };
-        await verify();
-        await withDatabase(sqlite, paths, projection, false, async (target, checkProjection) => {
-          configureInitializationDb(target, "projection");
-          await checkProjection();
+          let kind: Publication["kind"] = "ready";
+          let anchor = base.anchor;
+          if (intent) {
+            const result =
+              mode === "startup"
+                ? await writer.recoverOrdinaryCommit(intent.bytes, base.anchor)
+                : await writer.appendPrepared(intent.bytes, base.anchor);
+            if (!result.ok) {
+              const failure =
+                result.error === "sync_failed"
+                  ? "log_unflushable"
+                  : result.error === "append_uncertain"
+                    ? "log_io_uncertain"
+                    : null;
+              if (!failure)
+                fail(result.error === "base_mismatch" ? "store_set_diverged" : result.error);
+              try {
+                await checkQueue();
+                value(await writer.checkScope());
+                holdWorkIntent(db, intent, failure);
+              } catch {
+                console.warn("workflow_work_log_hold_failed");
+              }
+              fail(failure);
+            }
+            const observation = result.value;
+            kind = "kind" in observation ? observation.kind : "completed";
+            anchor = "anchor" in observation ? observation.anchor : observation;
+          }
+          const applied = intent !== null && kind === "completed";
+          const confirmed = applied ? next : history;
+          const bytes = applied ? Buffer.concat([prefix, intent.bytes]) : prefix;
+          verifyAnchor(bytes, log.identity, anchor);
+          const verify = async () => {
+            await checkQueue();
+            await verifyUnchangedLog(writer, { bytes, identity: log.identity });
+            requireQueue(db, base, intent);
+          };
           await verify();
-          projectHistory(target, confirmed);
-          await verify();
-          await checkProjection();
-          if (projectionPosition(target, confirmed) !== confirmed.events.length - 1)
-            fail("store_set_diverged");
-          if (intent)
-            resolveWorkIntent(db, intent, applied ? { history: confirmed, anchor } : null);
-        });
-        return { kind, history: confirmed, anchor };
-      },
-    });
-  });
+          await withDatabase(sqlite, paths, projection, false, async (target, checkProjection) => {
+            configureInitializationDb(target, "projection");
+            await checkProjection();
+            await verify();
+            projectHistory(target, confirmed);
+            await verify();
+            await checkProjection();
+            if (projectionPosition(target, confirmed) !== confirmed.events.length - 1)
+              fail("store_set_diverged");
+            if (intent)
+              resolveWorkIntent(db, intent, applied ? { history: confirmed, anchor } : null);
+          });
+          return { kind, history: confirmed, anchor };
+        },
+      });
+    },
+    checkFiles,
+  );
 }
 
-/** The writer lease covers the whole consistency check, including the final queue transaction. */
-export function withWorkStore<T>(
+function withWorkLease<T>(
   sqlite: SqliteModule,
   input: WorkStoreOptions,
-  mode: "startup" | "write" | "read",
-  action: (store: WorkSession) => Promise<T>,
+  action: (context: Context) => Promise<T>,
   io?: EventLogFileIo,
 ): Promise<Result<T, StoreInitializationError>> {
   return run(async () => {
@@ -251,10 +292,38 @@ export function withWorkStore<T>(
         async (writer) => {
           const queue = await inspectDatabase(paths, paths.queue);
           const projection = await inspectDatabase(paths, paths.projection);
-          return session({ sqlite, options, paths, writer, queue, projection }, mode, action);
+          return action({ sqlite, options, paths, writer, queue, projection });
         },
         io,
       ),
     );
   }, "invalid_work_state");
+}
+
+/** The writer lease covers the whole consistency check, including the final queue transaction. */
+export function withWorkStore<T>(
+  sqlite: SqliteModule,
+  input: WorkStoreOptions,
+  mode: "startup" | "write" | "read",
+  action: (store: WorkSession) => Promise<T>,
+  io?: EventLogFileIo,
+): Promise<Result<T, StoreInitializationError>> {
+  return withWorkLease(sqlite, input, (context) => session(context, mode, action), io);
+}
+
+/** Explicit startup only, after ordinary recovery. Reopen the queue before releasing the lease. */
+export function upgradeControlQueue(
+  sqlite: SqliteModule,
+  input: WorkStoreOptions,
+  io?: EventLogFileIo,
+): Promise<Result<QueueUpgrade, StoreInitializationError>> {
+  return withWorkLease(
+    sqlite,
+    input,
+    async (context) => {
+      const expected = await session(context, "upgrade", (store) => upgradeQueue(context, store));
+      return session(context, "confirm", (store) => verifyUpgradedQueue(context, store, expected));
+    },
+    io,
+  );
 }

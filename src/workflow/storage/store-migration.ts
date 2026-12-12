@@ -28,6 +28,7 @@ import {
   type InitializationDbRole,
 } from "./store-schema.js";
 
+import { requireControlMigration, hasControlVersion } from "./work-queue.js";
 import { readMigrations, type MigrationRecord } from "./store-migration-records.js";
 
 interface MigrationInput {
@@ -56,33 +57,59 @@ type MigrationScope = Pick<MigrationInput, "projectId" | "maxSegmentBytes">;
 /** Preflight for every new writer and for reopening the current format. Only startup migrates. */
 export async function requireCurrentStores(
   input: Pick<MigrationInput, "sqlite" | "paths" | "queue" | "projection"> &
-    MigrationScope & { readonly storeSetId: string | null },
-): Promise<void> {
+    MigrationScope & {
+      readonly storeSetId: string | null;
+      readonly controlQueue?: "work" | "migration";
+      readonly beforeClose?: () => Promise<void>;
+    },
+): Promise<MigrationRecord | null> {
   async function read(role: InitializationDbRole) {
     const file = input[role];
     if (file.identity === null) return null;
-    return withDatabase(input.sqlite, input.paths, file, true, (db) =>
-      withinTransaction(db, "BEGIN", () => {
-        const version = schemaVersion(db, role);
-        if (version === 1) fail("startup_required");
-        if (version === 0) return null;
-        const records = readMigrations(db, role, input);
-        for (const record of Object.values(records)) {
-          if (record && record.status !== "applied") fail("startup_required");
-          if (record && record.storeSetId !== null && record.storeSetId !== input.storeSetId)
-            fail("migration_failed");
-        }
-        return records;
-      }),
+    return withDatabase(
+      input.sqlite,
+      input.paths,
+      file,
+      true,
+      (db) =>
+        withinTransaction(db, "BEGIN", () => {
+          if (
+            role === "queue" &&
+            input.controlQueue &&
+            input.storeSetId !== null &&
+            hasControlVersion(db)
+          ) {
+            return requireControlMigration(
+              db,
+              {
+                projectId: input.projectId,
+                storeSetId: input.storeSetId,
+              },
+              input.controlQueue,
+            );
+          }
+          const version = schemaVersion(db, role);
+          if (version === 1) fail("startup_required");
+          if (version === 0) return null;
+          const records = readMigrations(db, role, input);
+          for (const record of Object.values(records)) {
+            if (record && record.status !== "applied") fail("startup_required");
+            if (record && record.storeSetId !== null && record.storeSetId !== input.storeSetId)
+              fail("migration_failed");
+          }
+          return { ...records, control: null };
+        }),
+      input.beforeClose,
     );
   }
   const queue = await read("queue");
   const projection = await read("projection");
   // Rebuilding a projection does not reproduce technical metadata. Any surviving proof must match.
   if (projection?.projection) checkEqual(projection.projection, queue?.projection);
+  return queue?.control ?? null;
 }
 
-function checkIntegrity(db: DatabaseSync): void {
+export function checkMigrationIntegrity(db: DatabaseSync): void {
   if (
     db.prepare("PRAGMA integrity_check(1)").get()?.["integrity_check"] !== "ok" ||
     db.prepare("PRAGMA foreign_key_check").get() !== undefined
@@ -139,7 +166,7 @@ function readState(
 
 function readLegacy(db: DatabaseSync, input: MigrationInput, role: InitializationDbRole) {
   if (schemaVersion(db, role) !== 1) fail("migration_failed");
-  checkIntegrity(db);
+  checkMigrationIntegrity(db);
   return readState(db, input, role);
 }
 
@@ -254,7 +281,7 @@ async function replaceLegacy(
         if (schemaVersion(db, role) !== SCHEMA_VERSION) fail("migration_failed");
         checkEqual(readState(db, input, role), original);
         checkEqual(readMigrations(db, role, input)[role], record);
-        checkIntegrity(db);
+        checkMigrationIntegrity(db);
       });
     } catch (cause) {
       if (!db.isTransaction && schemaVersion(db, role) === 1) {

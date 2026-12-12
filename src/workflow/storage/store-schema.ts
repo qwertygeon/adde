@@ -210,6 +210,13 @@ export function configureInitializationDb(db: DatabaseSync, role: Initialization
     if (db.prepare("PRAGMA journal_mode = WAL").get()?.["journal_mode"] !== "wal") {
       fail("sqlite_configuration_failed");
     }
+    configureDurability(db, role);
+  });
+}
+
+/** Set connection-local durability only after the caller has recognized a WAL database. */
+export function configureDurability(db: DatabaseSync, role: InitializationDbRole): void {
+  sqliteResult("sqlite_configuration_failed", () => {
     db.exec(role === "queue" ? "PRAGMA synchronous = FULL" : "PRAGMA synchronous = NORMAL");
     if (role === "queue" && process.platform === "darwin") {
       db.exec("PRAGMA fullfsync = ON");

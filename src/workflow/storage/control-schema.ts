@@ -7,13 +7,17 @@ import {
   statement,
 } from "./store-schema.js";
 
-// Only the read-side contract. Creating or upgrading a runtime store remains a startup operation.
+// Adding columns in place preserves queue_meta and every existing foreign-key reference.
+export const CONTROL_META_COLUMNS = Object.freeze([
+  "latest_restore_key_id TEXT REFERENCES control_keys(key_id)",
+  "control_sha256 TEXT CHECK (control_sha256 IS NULL OR length(control_sha256) = 64)",
+]);
 export const CONTROL_QUEUE_VERSION = 3;
 export const CONTROL_QUEUE_SCHEMA = Object.freeze({
   ...QUEUE_V2_TABLES,
   queue_meta: QUEUE_V2_TABLES.queue_meta.replace(
-    "restore_detected_at TEXT",
-    "restore_detected_at TEXT, latest_restore_key_id TEXT REFERENCES control_keys(key_id)",
+    /\) STRICT$/,
+    `, ${CONTROL_META_COLUMNS.join(", ")}) STRICT`,
   ),
   schema_migrations: `CREATE TABLE schema_migrations (
     role TEXT NOT NULL CHECK (role IN ('queue','projection')),
@@ -39,6 +43,27 @@ export const CONTROL_QUEUE_SCHEMA = Object.freeze({
   control_nonces: `CREATE TABLE control_nonces (
     key_id TEXT NOT NULL REFERENCES control_keys(key_id), nonce TEXT NOT NULL,
     request_id TEXT NOT NULL, consumed_at TEXT NOT NULL, PRIMARY KEY (key_id, nonce)
+  ) STRICT`,
+  control_submissions: `CREATE TABLE control_submissions (
+    submission_id TEXT PRIMARY KEY CHECK (length(CAST(submission_id AS BLOB)) BETWEEN 1 AND 64
+      AND instr(submission_id,char(0)) = 0 AND submission_id GLOB '[A-Za-z0-9]*'
+      AND submission_id NOT GLOB '*[^A-Za-z0-9_-]*'),
+    event_id TEXT NOT NULL UNIQUE CHECK (length(CAST(event_id AS BLOB)) BETWEEN 5 AND 68
+      AND instr(event_id,char(0)) = 0 AND event_id GLOB 'evt_*'
+      AND substr(event_id,5) NOT GLOB '*[^A-Za-z0-9]*'),
+    kind TEXT NOT NULL CHECK (kind IN ('original','replay')),
+    delivery TEXT NOT NULL CHECK (delivery IN ('waiting','published','collected')),
+    UNIQUE (event_id, kind)
+  ) STRICT`,
+  submission_delivery:
+    "CREATE INDEX submission_delivery ON control_submissions(delivery, submission_id)",
+  control_nonce_windows: `CREATE TABLE control_nonce_windows (
+    key_id TEXT NOT NULL, nonce TEXT NOT NULL, acceptance_id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK (kind = 'original'),
+    retain_through_ms INTEGER NOT NULL CHECK (retain_through_ms BETWEEN -9007199254740991 AND 9007199254740991),
+    PRIMARY KEY (key_id, nonce),
+    FOREIGN KEY (key_id, nonce) REFERENCES control_nonces(key_id, nonce),
+    FOREIGN KEY (acceptance_id, kind) REFERENCES control_submissions(event_id, kind)
   ) STRICT`,
 });
 

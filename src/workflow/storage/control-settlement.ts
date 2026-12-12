@@ -21,7 +21,7 @@ import {
   type OriginalCancellation,
   type RefusalResponse,
 } from "./cancellation-history.js";
-import { readSubmissionEvent } from "./control-claim.js";
+import { readSubmission } from "./control-claim.js";
 import { entity } from "./event-fields.js";
 import { prepareCancellationCommit } from "./event-log.js";
 import type { EventLogAnchor, EventLogFileIo } from "./event-log-file.js";
@@ -166,16 +166,24 @@ async function advance(
   prior?: ConfirmedEffect,
 ): Promise<Result<Answer | ConfirmedEffect, ControlHoldError>> {
   const { base, history, prefix, options } = store;
-  const event = await readSubmissionEvent(store, submissionId, true);
+  const submission = await readSubmission(store, submissionId);
+  const event = submission?.event;
   if (prior) {
     verifyAnchor(prefix.subarray(0, prior.anchor.end), base.anchor.identity, prior.anchor);
     if (event?.id !== prior.acceptanceId) fail("store_set_diverged");
   }
   if (!event) return ok(null);
-  if (event.type === "control_request_refused") return ok(refusalResponse(base.projectId, event));
+  if (event.type === "control_request_refused")
+    return ok(submission.delivery === "waiting" ? refusalResponse(base.projectId, event) : null);
   const acceptanceId = entity("event", event.id);
   const record = history.cancellations.accepted.get(event.id);
   if (!acceptanceId || !record || (prior && !record.effect)) fail("store_set_diverged");
+  // A competing handler can finish and deliver after our first lease. Check its proof
+  // before suppressing the already published response.
+  if (submission.delivery !== "waiting") {
+    if (!record.completion) fail("store_set_diverged");
+    return ok(null);
+  }
   const { requestId, target } = event.payload;
   if (record.completion)
     return ok(completionResponse(base.projectId, requestId, record.completion));
@@ -235,7 +243,8 @@ export async function settleCancellation(
     if (first.value?.type !== "effect") return ok(first.value);
     const second = await step(first.value);
     if (!second.ok) return second;
-    if (second.value?.type !== "control_request_completed") fail("store_set_diverged");
+    if (second.value !== null && second.value.type !== "control_request_completed")
+      fail("store_set_diverged");
     return ok(second.value);
   }, "invalid_work_state");
   return result.ok ? result.value : result;

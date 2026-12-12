@@ -392,30 +392,43 @@ export function withWorkStore<T>(
   return withWorkLease(sqlite, input, (context) => session(context, mode, action), io);
 }
 
-/** Keep both failures if a final file check also fails after an unconfirmed control hold. */
-export async function withPublication<T, E extends ControlHoldError | "control_queue_required">(
+/** Preserve publication failures across close errors and surface a failed final store check. */
+export async function withPublication<T, E extends string>(
   sqlite: SqliteModule,
   options: WorkStoreOptions,
   mode: "read" | "write" | "startup",
   action: (store: WorkSession) => Promise<Result<T, E>>,
   io?: EventLogFileIo,
 ): Promise<Result<T, StoreInitializationError | E>> {
-  let hold: Result<never, E> | undefined;
+  let primary: E | undefined;
   const result = await withWorkStore(
     sqlite,
     options,
     mode,
     async (store) => {
       const outcome = await action(store);
-      if (!outcome.ok && outcome.error !== "control_queue_required") hold = outcome;
+      if (!outcome.ok && outcome.error !== "control_queue_required") primary = outcome.error;
       return outcome;
     },
     io,
   );
   if (result.ok) return result.value;
-  if (!hold) return result;
-  console.warn("workflow_control_hold_final_check_failed", result.error);
-  return hold;
+  if (primary === undefined) return result;
+  // Cleanup remains pending, but an invalid store must stop the next delivery attempt.
+  if (
+    primary === "response_cleanup_pending" &&
+    result.error !== "sqlite_close_failed" &&
+    result.error !== "writer_close_failed"
+  ) {
+    console.warn("workflow_response_cleanup_pending");
+    return result;
+  }
+  const code =
+    primary === "log_write_hold_unconfirmed" || primary === "log_flush_hold_unconfirmed"
+      ? "workflow_control_hold_final_check_failed"
+      : "workflow_response_final_check_failed";
+  console.warn(code, result.error);
+  return err(primary);
 }
 
 /** Control admission and failure codes stay out of the ordinary Work interface. */

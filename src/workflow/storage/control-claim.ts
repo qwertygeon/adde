@@ -18,6 +18,7 @@ import type { SqliteModule } from "../sqlite.js";
 import type { CancellationAccepted, ReplayRefused } from "./cancellation-codec.js";
 import { verifyInClaim } from "./control-reader.js";
 import {
+  isDeliveryState,
   requireUnusedSubmission,
   validSubmissionId,
   type ClaimMutation,
@@ -207,17 +208,13 @@ export function findControlSubmission(
   submissionId: string,
 ): Stored<ControlReceipt | null> {
   return withControlStore(sqlite, options, "read", async (store) => {
-    const event = await readSubmissionEvent(store, submissionId);
-    return ok(event && receipt(event));
+    const submission = await readSubmission(store, submissionId);
+    return ok(submission && receipt(submission.event));
   });
 }
 
 /** Read only the event bound to this specific daemon-owned submission. */
-export async function readSubmissionEvent(
-  store: WorkSession,
-  submissionId: string,
-  waitingOnly = false,
-) {
+export async function readSubmission(store: WorkSession, submissionId: string) {
   const { queue, base, history } = store;
   if (!validSubmissionId(submissionId)) fail("invalid_submission");
   await store.check();
@@ -228,7 +225,9 @@ export async function readSubmissionEvent(
       "SELECT event_id,kind,delivery FROM main.control_submissions WHERE submission_id=?",
       submissionId,
     );
-    if (!row || (waitingOnly && row["delivery"] !== "waiting")) return null;
+    if (!row) return null;
+    const delivery = row["delivery"];
+    if (!isDeliveryState(delivery)) fail("store_set_diverged");
     const id = entity("event", row["event_id"]);
     if (!id) fail("store_set_diverged");
     const event =
@@ -236,6 +235,6 @@ export async function readSubmissionEvent(
         ? history.cancellations.accepted.get(id)?.event
         : history.cancellations.refused.get(id);
     if (!event) fail("store_set_diverged");
-    return event;
+    return { event, delivery };
   });
 }

@@ -9,6 +9,12 @@ import { fail } from "./store-files.js";
 import { one } from "./store-schema.js";
 import type { WorkHistory } from "./work-history.js";
 
+export type DeliveryState = "waiting" | "published" | "collected";
+
+export function isDeliveryState(value: unknown): value is DeliveryState {
+  return value === "waiting" || value === "published" || value === "collected";
+}
+
 type ClaimEvent = CancellationAccepted | ReplayRefused;
 
 /** Transient evidence in the queue intent. Neither the request bytes nor the key are retained. */
@@ -116,7 +122,7 @@ export function controlDigest(db: DatabaseSync, history?: WorkHistory): string |
     replays = 0;
   for (const row of db.prepare(EVIDENCE).iterate()) {
     const id = entity("event", row["event_id"]);
-    if (!id || !validSubmissionId(row["submission_id"]) || row["delivery"] !== "waiting")
+    if (!id || !validSubmissionId(row["submission_id"]) || !isDeliveryState(row["delivery"]))
       fail("store_set_diverged");
     if (row["kind"] === "original") {
       originals++;
@@ -137,9 +143,11 @@ export function controlDigest(db: DatabaseSync, history?: WorkHistory): string |
       )
         fail("store_set_diverged");
       if (records) {
-        const event = records.accepted.get(id)?.event;
+        const record = records.accepted.get(id);
+        const event = record?.event;
         if (
           !event ||
+          (row["delivery"] !== "waiting" && !record.completion) ||
           event.payload.requestId !== requestId ||
           event.payload.keyId !== key ||
           event.occurredAt !== time

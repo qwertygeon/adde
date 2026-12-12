@@ -1,7 +1,7 @@
 import { constants as bufferConstants } from "node:buffer";
 import { createHash } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
-import { open, type FileHandle } from "node:fs/promises";
+import { lstat, open, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { errCode } from "../../shared/errors.js";
 import { isSafeSegment, projectPaths, vaultPaths } from "../../shared/paths.js";
@@ -62,12 +62,23 @@ export type EventLogFileError =
   | "append_uncertain"
   | "sync_failed";
 
+interface FirstSegment {
+  readonly bytes: Buffer;
+  readonly identity: string;
+}
+
 export interface EventLogWriter {
+  /** Read the named segment under this lease, including any interrupted line. */
+  inspectFirstSegment(): Promise<Result<FirstSegment | null, EventLogFileError>>;
+  /** Recheck the lease and canonical event directory before another store changes. */
+  checkScope(): Promise<Result<void, EventLogFileError>>;
   /** Append one commit's exact bytes from trusted bounded preparation, using the caller's prior anchor. */
   appendPrepared(
     bytes: Uint8Array,
     expectedBase: EventLogAnchor | null,
   ): Promise<Result<EventLogAnchor, EventLogFileError>>;
+  /** Complete and flush only the exact prefix of the trusted, persisted first intent. */
+  completeInitialization(bytes: Uint8Array): Promise<Result<EventLogAnchor, EventLogFileError>>;
 }
 
 export interface EventLogFileIo {
@@ -127,9 +138,13 @@ function sameSnapshot(before: BigIntStats, after: BigIntStats): boolean {
   );
 }
 
-async function checkNamedLog(context: AppendContext, file: FileHandle): Promise<BigIntStats> {
+async function checkScopePaths(context: AppendContext): Promise<void> {
   await context.checkWriter();
   await checkDirectory(context.directory);
+}
+
+async function checkNamedLog(context: AppendContext, file: FileHandle): Promise<BigIntStats> {
+  await checkScopePaths(context);
   return namedRegularFile(context.path, file);
 }
 
@@ -175,12 +190,67 @@ async function readSnapshot(
   return bytes;
 }
 
+async function inspectFirstSegment(
+  context: AppendContext,
+): Promise<Result<FirstSegment | null, EventLogFileError>> {
+  const { options, path } = context;
+  let file: FileHandle;
+  try {
+    await checkScopePaths(context);
+  } catch {
+    return err("unsafe_path");
+  }
+  try {
+    file = await open(path, constants.O_RDONLY | GUARDED_OPEN);
+  } catch (cause) {
+    if (errCode(cause) === "ELOOP") return err("unsafe_path");
+    if (errCode(cause) !== "ENOENT") return err("log_open_failed");
+    try {
+      await lstat(path);
+      return err("base_mismatch");
+    } catch (secondCause) {
+      if (errCode(secondCause) !== "ENOENT") return err("log_open_failed");
+    }
+    try {
+      await checkScopePaths(context);
+      return ok(null);
+    } catch {
+      return err("unsafe_path");
+    }
+  }
+
+  let result: Result<FirstSegment, EventLogFileError>;
+  try {
+    const before = await checkNamedLog(context, file);
+    result =
+      before.size > BigInt(options.maxSegmentBytes)
+        ? err("append_limit")
+        : ok({ bytes: await readSnapshot(context, file, before), identity: fileIdentity(before) });
+  } catch (cause) {
+    result = err(cause instanceof PathIdentityError ? "unsafe_path" : "log_read_failed");
+  }
+  try {
+    await file.close();
+  } catch {
+    console.warn("workflow_event_log_close_failed");
+    if (result.ok) return err("log_read_failed");
+  }
+  return result;
+}
+
+type AppendTarget =
+  | { readonly kind: "append"; readonly base: EventLogAnchor | null }
+  | { readonly kind: "completeInitialization" };
+
 async function appendToDisk(
   context: AppendContext,
   bytes: Buffer,
-  base: EventLogAnchor | null,
+  target: AppendTarget,
+  inspectedIdentity: string | null | undefined,
 ): Promise<Result<EventLogAnchor, EventLogFileError>> {
   const { options, path, io } = context;
+  const completing = target.kind === "completeInitialization";
+  const base = target.kind === "append" ? target.base : null;
   const commits = completeCommits(bytes, options.projectId);
   const next = commits?.[0];
   if (commits?.length !== 1 || !next) return err("invalid_commit");
@@ -196,27 +266,34 @@ async function appendToDisk(
   let file: FileHandle | undefined;
   const progress: { phase: "opening" | "reading" | "writing" | "syncing" } = { phase: "opening" };
   const append = async (): Promise<Result<EventLogAnchor, EventLogFileError>> => {
-    await context.checkWriter();
-    await checkDirectory(context.directory);
+    await checkScopePaths(context);
     const flags = constants.O_RDWR | constants.O_APPEND | GUARDED_OPEN;
+    let created = false;
     try {
       file = await open(path, flags);
     } catch (cause) {
       if (errCode(cause) !== "ENOENT") throw cause;
-      if (base !== null) return err("base_mismatch");
-      await context.checkWriter();
-      await checkDirectory(context.directory);
+      if (base !== null || typeof inspectedIdentity === "string") return err("base_mismatch");
+      await checkScopePaths(context);
       file = await open(path, flags | constants.O_CREAT | constants.O_EXCL, 0o600);
+      created = true;
     }
 
     progress.phase = "reading";
     const before = await checkNamedLog(context, file);
-    const end = base?.end ?? 0;
-    if (before.size !== BigInt(end) || (base && fileIdentity(before) !== base.identity)) {
+    const identity = fileIdentity(before);
+    const expectedIdentity = base === null ? inspectedIdentity : base.identity;
+    if (!created && expectedIdentity !== undefined && identity !== expectedIdentity) {
+      return err("base_mismatch");
+    }
+    if (completing && before.size > BigInt(bytes.length)) return err("base_mismatch");
+    const end = completing ? Number(before.size) : (base?.end ?? 0);
+    if (before.size !== BigInt(end)) {
       return err("base_mismatch");
     }
     const prefix = await readSnapshot(context, file, before);
-    const expected = Buffer.concat([prefix, bytes]);
+    if (completing && !prefix.equals(bytes.subarray(0, end))) return err("base_mismatch");
+    const expected = completing ? bytes : Buffer.concat([prefix, bytes]);
     if (base !== null) {
       if (hash(prefix) !== base.sha256) return err("base_mismatch");
       const previous = completeCommits(prefix, options.projectId);
@@ -228,11 +305,11 @@ async function appendToDisk(
 
     if (!sameSnapshot(before, await checkNamedLog(context, file))) return err("base_mismatch");
     progress.phase = "writing";
-    const identity = fileIdentity(before);
+    const remaining = completing ? bytes.subarray(end) : bytes;
     let offset = 0;
-    while (offset < bytes.length) {
-      const written = await io.write(file, bytes, offset);
-      if (!Number.isSafeInteger(written) || written <= 0 || written > bytes.length - offset) {
+    while (offset < remaining.length) {
+      const written = await io.write(file, remaining, offset);
+      if (!Number.isSafeInteger(written) || written <= 0 || written > remaining.length - offset) {
         return err("append_uncertain");
       }
       offset += written;
@@ -329,26 +406,74 @@ export async function withEventLogWriter<T>(
   };
   let active = true;
   let needsRecovery = false;
-  let inFlight: Promise<Result<EventLogAnchor, EventLogFileError>> | undefined;
-  const writer: EventLogWriter = {
-    appendPrepared(bytes, base) {
-      if (!active) return Promise.resolve(err("writer_scope_ended"));
-      if (inFlight) return Promise.resolve(err("append_busy"));
-      if (needsRecovery) return Promise.resolve(err("writer_needs_recovery"));
-      if (!positiveSize(bytes.byteLength) || bytes.byteLength > options.maxAppendBytes) {
-        return Promise.resolve(err("append_limit"));
+  let inFlight: Promise<unknown> | undefined;
+  let inspectedIdentity: string | null | undefined;
+
+  function runOperation<T>(
+    operation: () => Result<T, EventLogFileError> | Promise<Result<T, EventLogFileError>>,
+    writing = false,
+  ): Promise<Result<T, EventLogFileError>> {
+    if (!active) return Promise.resolve(err("writer_scope_ended"));
+    if (inFlight) return Promise.resolve(err("append_busy"));
+    if (writing && needsRecovery) return Promise.resolve(err("writer_needs_recovery"));
+    const result = operation();
+    if (!(result instanceof Promise)) return Promise.resolve(result);
+    const pending = result.finally(() => {
+      inFlight = undefined;
+    });
+    inFlight = pending;
+    return pending;
+  }
+
+  function prepareWrite(
+    bytes: Uint8Array,
+    target: AppendTarget,
+  ): Promise<Result<EventLogAnchor, EventLogFileError>> {
+    return runOperation(() => {
+      const completing = target.kind === "completeInitialization";
+      const limit = completing ? options.maxSegmentBytes : options.maxAppendBytes;
+      if (!positiveSize(bytes.byteLength) || bytes.byteLength > limit) {
+        if (completing) needsRecovery = true;
+        return err("append_limit");
       }
       // Snapshot the caller's bytes and anchor before the first await.
-      inFlight = appendToDisk(context, Buffer.from(bytes), base === null ? null : { ...base }).then(
+      const snapshot =
+        target.kind === "append" && target.base !== null
+          ? { ...target, base: { ...target.base } }
+          : target;
+      return appendToDisk(context, Buffer.from(bytes), snapshot, inspectedIdentity).then(
         (result) => {
           if (!result.ok) {
-            needsRecovery = result.error === "append_uncertain" || result.error === "sync_failed";
+            needsRecovery =
+              completing || result.error === "append_uncertain" || result.error === "sync_failed";
           }
-          inFlight = undefined;
           return result;
         },
       );
-      return inFlight;
+    }, true);
+  }
+
+  const writer: EventLogWriter = {
+    inspectFirstSegment: () =>
+      runOperation(async () => {
+        const result = await inspectFirstSegment(context);
+        if (result.ok) inspectedIdentity = result.value?.identity ?? null;
+        return result;
+      }),
+    checkScope: () =>
+      runOperation(async () => {
+        try {
+          await checkScopePaths(context);
+          return ok(undefined);
+        } catch {
+          return err("unsafe_path");
+        }
+      }),
+    appendPrepared(bytes, base) {
+      return prepareWrite(bytes, { kind: "append", base });
+    },
+    completeInitialization(bytes) {
+      return prepareWrite(bytes, { kind: "completeInitialization" });
     },
   };
 

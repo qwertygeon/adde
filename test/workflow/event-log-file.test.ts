@@ -211,6 +211,254 @@ describe.skipIf(process.platform !== "darwin")("event log file writer", () => {
     expect(await readFile(`${log}.saved`)).toEqual(bytes);
   });
 
+  it.for(["absent", "empty", "a cut UTF-8 fragment", "complete"] as const)(
+    "completes a first initialization when the segment is %s",
+    async (existing, context) => {
+      const { options, log } = await fixture(context);
+      const storeSetId = "fixture-한글";
+      const first = initial(storeSetId).bytes;
+      const cut = first.indexOf(Buffer.from("한")) + 1;
+      expect(cut).toBeGreaterThan(1);
+      expect(first.subarray(0, cut).includes(0x0a)).toBe(false);
+      const end =
+        existing === "complete" ? first.length : existing === "a cut UTF-8 fragment" ? cut : 0;
+      const prefix = first.subarray(0, end);
+      if (existing !== "absent") await writeFile(log, prefix);
+
+      const operations: string[] = [];
+      const io: EventLogFileIo = {
+        async write(file, bytes, offset) {
+          operations.push("write");
+          expect(bytes.subarray(offset)).toEqual(first.subarray(end));
+          return nativeWrite(file, bytes, offset);
+        },
+        async sync(file) {
+          operations.push("sync");
+          await file.sync();
+        },
+        async syncDirectory(file) {
+          operations.push("sync directory");
+          await file.sync();
+        },
+      };
+      const anchor = value(
+        await withEventLogWriter(
+          { ...options, storeSetId },
+          async (writer) => {
+            const before = value(await writer.inspectFirstSegment());
+            expect(await writer.checkScope()).toEqual({ ok: true, value: undefined });
+            if (existing === "absent") {
+              expect(before).toBeNull();
+              await expect(access(log)).rejects.toMatchObject({ code: "ENOENT" });
+            } else {
+              expect(before?.bytes).toEqual(prefix);
+            }
+            if (end > 0) {
+              expect(await writer.appendPrepared(first, null)).toEqual({
+                ok: false,
+                error: "base_mismatch",
+              });
+              expect(await readFile(log)).toEqual(prefix);
+            }
+            const anchor = value(await writer.completeInitialization(first));
+            if (before !== null) expect(anchor.identity).toBe(before.identity);
+            expect(value(await writer.inspectFirstSegment())).toEqual({
+              bytes: first,
+              identity: anchor.identity,
+            });
+            return anchor;
+          },
+          io,
+        ),
+      );
+      expect(operations).toEqual(
+        existing === "complete" ? ["sync", "sync directory"] : ["write", "sync", "sync directory"],
+      );
+      expect(anchor).toMatchObject({
+        end: first.length,
+        lastCommitId: "cmt_test1",
+        sha256: createHash("sha256").update(first).digest("hex"),
+      });
+      expect(await readFile(log)).toEqual(first);
+    },
+  );
+
+  it.for(["different bytes", "extra bytes"] as const)(
+    "holds an initializing writer after seeing %s on disk",
+    async (mismatch, context) => {
+      const { options, log } = await fixture(context);
+      const first = initial().bytes;
+      const existing =
+        mismatch === "different bytes"
+          ? Buffer.from("different")
+          : Buffer.concat([first, Buffer.from("extra")]);
+      await writeFile(log, existing);
+      value(
+        await withEventLogWriter(options, async (writer) => {
+          expect(await writer.completeInitialization(first)).toEqual({
+            ok: false,
+            error: "base_mismatch",
+          });
+          expect(await writer.completeInitialization(first)).toEqual({
+            ok: false,
+            error: "writer_needs_recovery",
+          });
+          expect(value(await writer.inspectFirstSegment())?.bytes).toEqual(existing);
+          expect(await writer.checkScope()).toEqual({ ok: true, value: undefined });
+        }),
+      );
+      expect(await readFile(log)).toEqual(existing);
+    },
+  );
+
+  it("validates the complete bounded original intent before opening the log", async (context) => {
+    const { options, log } = await fixture(context);
+    const otherProject = value(parseProjectId("prj_other"));
+    const first = initial().bytes;
+    const cases = [
+      { bytes: first.subarray(0, first.length - 1), error: "invalid_commit" },
+      { bytes: work().bytes, error: "store_set_mismatch" },
+      { bytes: initial("other-store").bytes, error: "store_set_mismatch" },
+      { bytes: initial(storeSetId, otherProject).bytes, error: "invalid_commit" },
+      { bytes: Buffer.alloc(options.maxSegmentBytes + 1), error: "append_limit" },
+    ];
+    for (const { bytes, error } of cases) {
+      expect(
+        value(await withEventLogWriter(options, (writer) => writer.completeInitialization(bytes))),
+      ).toEqual({
+        ok: false,
+        error,
+      });
+      await expect(access(log)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+  });
+
+  it("completes a stored intent after the new append limit is lowered", async (context) => {
+    const { options, log } = await fixture(context);
+    const first = initial().bytes;
+    await writeFile(log, first.subarray(0, 7));
+    const tightened = { ...options, maxAppendBytes: first.length - 1 };
+    expect(await writeAndSync(tightened, first, null)).toEqual({
+      ok: false,
+      error: "append_limit",
+    });
+    expect(
+      value(await withEventLogWriter(tightened, (writer) => writer.completeInitialization(first))),
+    ).toMatchObject({
+      ok: true,
+      value: { end: first.length },
+    });
+    expect(await readFile(log)).toEqual(first);
+  });
+
+  it("bounds inspection before reading the physical segment", async (context) => {
+    const { options, log } = await fixture(context);
+    await writeFile(log, Buffer.alloc(options.maxSegmentBytes + 1));
+    value(
+      await withEventLogWriter(options, async (writer) => {
+        expect(await writer.inspectFirstSegment()).toEqual({ ok: false, error: "append_limit" });
+        expect(await writer.checkScope()).toEqual({ ok: true, value: undefined });
+      }),
+    );
+  });
+
+  it("refuses a like-for-like inode replacement after inspecting the initializing prefix", async (context) => {
+    const { options, log } = await fixture(context);
+    const bytes = initial().bytes;
+    const prefix = bytes.subarray(0, 7);
+    await writeFile(log, prefix);
+    value(
+      await withEventLogWriter(options, async (writer) => {
+        expect(value(await writer.inspectFirstSegment())?.bytes).toEqual(prefix);
+        await rename(log, `${log}.saved`);
+        await writeFile(log, prefix);
+        expect(await writer.completeInitialization(bytes)).toEqual({
+          ok: false,
+          error: "base_mismatch",
+        });
+      }),
+    );
+    expect(await readFile(log)).toEqual(prefix);
+    expect(await readFile(`${log}.saved`)).toEqual(prefix);
+  });
+
+  it("refuses to initialize a log that appears after an absent observation", async (context) => {
+    const { options, log } = await fixture(context);
+    const bytes = initial().bytes;
+    value(
+      await withEventLogWriter(options, async (writer) => {
+        expect(value(await writer.inspectFirstSegment())).toBeNull();
+        await writeFile(log, Buffer.alloc(0));
+        expect(await writer.appendPrepared(bytes, null)).toEqual({
+          ok: false,
+          error: "base_mismatch",
+        });
+        expect(await writer.completeInitialization(bytes)).toEqual({
+          ok: false,
+          error: "base_mismatch",
+        });
+      }),
+    );
+    expect(await readFile(log)).toEqual(Buffer.alloc(0));
+  });
+
+  it("rechecks the event directory even when no log write is planned", async (context) => {
+    const { options, log } = await fixture(context);
+    const directory = dirname(log);
+    value(
+      await withEventLogWriter(options, async (writer) => {
+        expect(value(await writer.inspectFirstSegment())).toBeNull();
+        await rename(directory, `${directory}.saved`);
+        await mkdir(directory);
+        expect(await writer.checkScope()).toEqual({ ok: false, error: "unsafe_path" });
+        expect(await writer.inspectFirstSegment()).toEqual({ ok: false, error: "unsafe_path" });
+      }),
+    );
+  });
+
+  it("finishes a read admitted before the callback exits", async (context) => {
+    const { options, log } = await fixture(context);
+    const bytes = initial().bytes;
+    await writeFile(log, bytes);
+    let inspecting: ReturnType<EventLogWriter["inspectFirstSegment"]> | undefined;
+    value(
+      await withEventLogWriter(options, (writer) => {
+        inspecting = writer.inspectFirstSegment();
+      }),
+    );
+    expect(await inspecting).toMatchObject({ ok: true, value: { bytes } });
+  });
+
+  it("keeps a fully written first intent unconfirmed after a reported sync failure", async (context) => {
+    const { options, log } = await fixture(context);
+    const bytes = initial().bytes;
+    await writeFile(log, bytes.subarray(0, 7));
+    const io: EventLogFileIo = {
+      write: nativeWrite,
+      async sync() {
+        throw new Error("injected sync failure");
+      },
+    };
+    value(
+      await withEventLogWriter(
+        options,
+        async (writer) => {
+          expect(await writer.completeInitialization(bytes)).toEqual({
+            ok: false,
+            error: "sync_failed",
+          });
+          expect(await writer.completeInitialization(bytes)).toEqual({
+            ok: false,
+            error: "writer_needs_recovery",
+          });
+          expect(value(await writer.inspectFirstSegment())?.bytes).toEqual(bytes);
+        },
+        io,
+      ),
+    );
+    expect(await readFile(log)).toEqual(bytes);
+  });
+
   it.for([
     ["symbolic link", symlink],
     ["hard link", link],
@@ -219,6 +467,12 @@ describe.skipIf(process.platform !== "darwin")("event log file writer", () => {
     const target = join(dirname(log), "different.jsonl");
     await writeFile(target, Buffer.alloc(0));
     await makeLink(target, log);
+    expect(
+      value(await withEventLogWriter(options, (writer) => writer.inspectFirstSegment())),
+    ).toEqual({
+      ok: false,
+      error: "unsafe_path",
+    });
     expect(await writeAndSync(options, initial().bytes, null)).toEqual({
       ok: false,
       error: "unsafe_path",
@@ -232,6 +486,8 @@ describe.skipIf(process.platform !== "darwin")("event log file writer", () => {
       await withEventLogWriter(options, async (writer) => {
         await rename(lock, `${lock}.old`);
         await writeFile(lock, "new lock inode");
+        expect(await writer.checkScope()).toEqual({ ok: false, error: "unsafe_path" });
+        expect(await writer.inspectFirstSegment()).toEqual({ ok: false, error: "unsafe_path" });
         return writer.appendPrepared(initial().bytes, null);
       }),
     );
@@ -409,7 +665,14 @@ describe.skipIf(process.platform !== "darwin")("event log file writer", () => {
       await writeAndSync({ ...options, maxAppendBytes: first.length - 1 }, first, null),
     ).toEqual({ ok: false, error: "append_limit" });
     await expect(access(log)).rejects.toMatchObject({ code: "ENOENT" });
-    const base = value(await writeAndSync(options, first, null));
+    const base = value(
+      await withEventLogWriter(options, async (writer) => {
+        const rejected = writer.appendPrepared(Buffer.alloc(options.maxAppendBytes + 1), null);
+        const admitted = writer.appendPrepared(first, null);
+        expect(await rejected).toEqual({ ok: false, error: "append_limit" });
+        return value(await admitted);
+      }),
+    );
     const limit = first.length + next.length - 1;
     const limited = { ...options, maxAppendBytes: next.length, maxSegmentBytes: limit };
     expect(await writeAndSync(limited, next, base)).toEqual({ ok: false, error: "append_limit" });
@@ -444,6 +707,12 @@ describe.skipIf(process.platform !== "darwin")("event log file writer", () => {
             ok: false,
             error: "append_busy",
           });
+          expect(await writer.inspectFirstSegment()).toEqual({ ok: false, error: "append_busy" });
+          expect(await writer.checkScope()).toEqual({ ok: false, error: "append_busy" });
+          expect(await writer.completeInitialization(first)).toEqual({
+            ok: false,
+            error: "append_busy",
+          });
           if (mode === "throw") throw new Error("callback failure");
           return 7;
         },
@@ -468,6 +737,18 @@ describe.skipIf(process.platform !== "darwin")("event log file writer", () => {
       else expect(await outcome).toEqual({ ok: true, value: 7 });
       expect(await nestedOutcome).toMatchObject({ ok: true });
       expect(await finishedWriter?.appendPrepared(expected, null)).toEqual({
+        ok: false,
+        error: "writer_scope_ended",
+      });
+      expect(await finishedWriter?.inspectFirstSegment()).toEqual({
+        ok: false,
+        error: "writer_scope_ended",
+      });
+      expect(await finishedWriter?.checkScope()).toEqual({
+        ok: false,
+        error: "writer_scope_ended",
+      });
+      expect(await finishedWriter?.completeInitialization(expected)).toEqual({
         ok: false,
         error: "writer_scope_ended",
       });

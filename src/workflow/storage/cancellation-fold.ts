@@ -9,7 +9,7 @@ import type {
   CancellationCompleted,
   CancellationEffect,
   CancellationOutcome,
-  ReplayRefused,
+  ControlRefused,
   CancellationEvent,
 } from "./cancellation-codec.js";
 import { fail } from "./store-files.js";
@@ -25,7 +25,7 @@ export interface Acceptance {
 }
 export interface CancellationRecords {
   readonly accepted: ReadonlyMap<string, Acceptance>;
-  readonly refused: ReadonlyMap<string, ReplayRefused>;
+  readonly refused: ReadonlyMap<string, ControlRefused>;
 }
 
 type Policy = "interchange" | "queue";
@@ -99,7 +99,7 @@ function checkCompletion(
 
 export function cancellationFold(policy: Policy) {
   const accepted = new Map<string, Acceptance>(),
-    refused = new Map<string, ReplayRefused>();
+    refused = new Map<string, ControlRefused>();
   function apply(works: Map<WorkId, StoredWork>, event: CancellationEvent) {
     if (event.type === "control_request_refused") {
       refused.set(event.id, event);

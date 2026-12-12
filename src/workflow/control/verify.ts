@@ -138,6 +138,14 @@ function policy(input: Omit<Verification, "restore">, mode: Verification["mode"]
   return { projectId, nowMs: Date.parse(now), skewMs, maxRequestBytes };
 }
 
+/** Used only when the daemon has observed more than the absolute transport limit. */
+export function oversizedControlRequest(input: Omit<RequestContext, "mode">) {
+  return {
+    kind: "refused",
+    reason: policy({ ...input, mode: "ordinary" }, "ordinary") ? "too_large" : "invalid_context",
+  } as const;
+}
+
 function restoreFor(projectId: ProjectId, restore: RestoreBoundary | null) {
   const boundary = restore === null ? null : Object.freeze({ ...restore });
   if (
@@ -178,8 +186,14 @@ function checkMac(
     return "unavailable";
   // A previously accepted, future-dated request may outlive a lost nonce row.
   if (key.restoreKeyId !== (restore?.freshKeyId ?? null)) return "restore_key_required";
-  const expected = createHmac("sha256", secret).update(encoded, "utf8").digest();
-  return timingSafeEqual(expected, Buffer.from(mac, "hex")) ? undefined : "bad_mac";
+  // Local calculation failures leave the submission pending. A reader exception
+  // still propagates to the caller that owns the store and its recovery.
+  try {
+    const expected = createHmac("sha256", secret).update(encoded, "utf8").digest();
+    return timingSafeEqual(expected, Buffer.from(mac, "hex")) ? undefined : "bad_mac";
+  } catch {
+    return "unavailable";
+  }
 }
 
 /** Only the transactional writer may retain the checked fields for a replay intent. */

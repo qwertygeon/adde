@@ -416,15 +416,18 @@ describe("migration evidence", () => {
     expect(await migrate(s)).toMatchObject(failed);
   });
 
-  it("preserves nonce ownership and does not admit a refusal before its event is supported", async (t) => {
+  it("preserves nonce ownership and rejects an orphan refusal or unsupported kind", async (t) => {
     const s = await deliveryFixture(t);
     const sql =
       "INSERT INTO control_submissions VALUES('declined','evt_Decline','refused','waiting')";
     expect(() => change(s, sql)).toThrow();
     expect(await migrate(s)).toEqual(upgraded);
-    change(s, sql);
+    // Format 4 now recognizes 'refused'. Preserve the independent reader checks for an unknown kind.
+    change(s, "PRAGMA ignore_check_constraints=ON;" + sql.replace("'refused'", "'future'"));
     expect(await preflight(s)).toMatchObject({ kind: "held", reason: "store_unavailable" });
     expect(await s.lookup()).toEqual({ kind: "unavailable" });
+    change(s, "UPDATE control_submissions SET kind='refused' WHERE submission_id='declined'");
+    // Even a supported kind cannot be used to write or publish without its confirmed event.
     expect(() => change(s, "UPDATE control_nonce_windows SET acceptance_id='evt_Decline'")).toThrow(
       /FOREIGN KEY/,
     );

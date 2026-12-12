@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { types } from "node:util";
 import {
   canonicalJson,
@@ -6,7 +7,7 @@ import {
   type ControlRequestId,
   type ProjectId,
 } from "../domain/index.js";
-import { parseJsonTokens } from "../strict-json.js";
+import { parseSubmissionJson } from "../strict-json.js";
 import { CONTROL_OPERATIONS, type ControlOperation } from "./operations.js";
 
 export const CONTROL_REQUEST_BYTES = 16 * 1024;
@@ -96,16 +97,13 @@ export function decodeControlEnvelope(
   if (!types.isUint8Array(bytes) || types.isSharedArrayBuffer(bytes.buffer))
     return invalid("invalid_input");
   if (bytes.byteLength > maxBytes) return invalid("too_large");
-  let text: string;
-  try {
-    // Keep a leading BOM in the input so JSON.parse rejects it.
-    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-  } catch {
-    return invalid("invalid_input");
-  }
-  const parsed = parseJsonTokens(text);
+  // Malformed bytes are an input verdict. A decoder failure on valid bytes
+  // belongs to the host and must leave this submission pending.
+  if (!isUtf8(bytes)) return invalid("invalid_input");
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  const parsed = parseSubmissionJson(text);
   if (!parsed || !object(parsed.input)) return invalid("invalid_input");
-  const { input, tokens, duplicates } = parsed;
+  const { input, rootIntegers, duplicates } = parsed;
   // Only explicit JSON fields belong to a request.
   Object.setPrototypeOf(input, null);
   const enable = !duplicates.root.has("op") && input.op === "workflow.enable";
@@ -117,7 +115,9 @@ export function decodeControlEnvelope(
   const auth = object(input.auth) ? input.auth : undefined;
   if (auth) Object.setPrototypeOf(auth, null);
   const keyId =
-    !duplicates.root.has("auth") && !duplicates.all.has("keyId") && isControlKeyId(auth?.keyId)
+    !duplicates.root.has("auth") &&
+    !duplicates.members.get("auth")?.has("keyId") &&
+    isControlKeyId(auth?.keyId)
       ? auth.keyId
       : undefined;
   const identity: ControlIdentity = {
@@ -134,7 +134,7 @@ export function decodeControlEnvelope(
     input.projectId !== projectId
   )
     return fail("invalid_project");
-  if (input.v !== 1 || !tokens.get(input)?.has("v")) return fail("unsupported_version");
+  if (input.v !== 1 || !rootIntegers.has("v")) return fail("unsupported_version");
   const operation = CONTROL_OPERATIONS.find((item) => item.v === input.v && item.op === input.op);
   if (!operation) return fail("unregistered_operation");
   if (!validTarget(operation, input.target)) return fail("invalid_target");

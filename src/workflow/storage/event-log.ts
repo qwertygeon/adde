@@ -14,6 +14,7 @@ import {
   encodeStoredEvent,
   validateEvent,
   type EventCodecError,
+  type EventReadMode,
   type StoredWorkflowEvent,
 } from "./event-codec.js";
 
@@ -88,7 +89,7 @@ function checkMember(
 export function scanEventLog(
   bytes: Uint8Array,
   expectedProjectId: ProjectId,
-  mode: "ordinary" | "with_cancellations" = "ordinary",
+  mode: EventReadMode = "ordinary",
 ): EventLogScan {
   const commits: VerifiedEventCommit[] = [];
   const seenCommits = new Set<CommitId>();
@@ -195,6 +196,7 @@ export function prepareCancellationCommit(
   input: unknown,
   expectedProjectId: ProjectId,
   limits: CancellationWriteLimits,
+  queueFormat?: 3 | 4,
 ): Result<{ readonly id: CommitId; readonly bytes: Buffer }, EventLogError> {
   if (typeof expectedProjectId !== "string" || !parseProjectId(expectedProjectId).ok)
     return err("invalid_project_id");
@@ -205,7 +207,11 @@ export function prepareCancellationCommit(
     "maxRefusalBytes",
   )?.value;
   if (!validLimit(maxRefusalBytes, 1)) return err("invalid_write_limits");
-  const event = validateEvent(input, expectedProjectId, "with_cancellations");
+  const event = validateEvent(
+    input,
+    expectedProjectId,
+    queueFormat === 4 ? "with_refusals" : "with_cancellations",
+  );
   if (!event.ok) return event;
   const value = event.value;
   if (!isCancellationType(value.type)) return err("unsupported_event_type");

@@ -215,7 +215,8 @@ export function prepareClaimIntent(
   )
     fail("invalid_work_state");
   const claim = pendingClaim(event, mutation);
-  if (!history.works.has(claim.input.target)) fail("invalid_work_state");
+  if (claim.kind === "refused" ? base.queueFormat !== 4 : !history.works.has(claim.input.target))
+    fail("invalid_work_state");
   const mutations = json({ claim: claim.input });
   const preconditions = json({
     base,

@@ -101,9 +101,10 @@ export function requireControlSchema(
   if (
     db
       .prepare(
-        "SELECT 1 FROM main.control_submissions WHERE kind IS NULL OR kind NOT IN ('original','replay') LIMIT 1",
+        `SELECT 1 FROM main.control_submissions WHERE kind IS NULL
+        OR (kind NOT IN ('original','replay') AND (?=0 OR kind!='refused')) LIMIT 1`,
       )
-      .get()
+      .get(refusal ? 1 : 0)
   )
     fail("unsupported_schema");
   return refusal ? REFUSAL_QUEUE_VERSION : CONTROL_QUEUE_VERSION;

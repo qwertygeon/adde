@@ -9,7 +9,7 @@ import {
 import type {
   CancellationCompleted,
   CancellationOutcome,
-  ReplayRefused,
+  ControlRefused,
 } from "./cancellation-codec.js";
 import type { Acceptance, Success, CancellationRecords } from "./cancellation-fold.js";
 import { entity } from "./event-fields.js";
@@ -50,7 +50,7 @@ function readEvidence(scope: Scope, snapshot: CancellationSnapshot): Evidence {
     prefix,
     projectId,
     storeSetId,
-    boundary.queueFormat !== undefined ? "queue" : "with_cancellations",
+    boundary.queueFormat ?? "with_cancellations",
   );
   verifyBoundary(boundary, history);
   return { projectId, storeSetId, ...history.cancellations };
@@ -85,16 +85,17 @@ export type CompletionResponse = ResponseFields & {
   readonly type: "control_request_completed";
   readonly outcome: CancellationOutcome;
 };
-export type RefusalResponse = ResponseFields & {
+export type RefusalResponse = Omit<ResponseFields, "requestId"> & {
+  readonly requestId?: ControlRequestId;
   readonly type: "control_request_refused";
-  readonly outcome: { readonly code: "nonce_reused" };
+  readonly outcome: { readonly code: ControlRefused["payload"]["reason"] };
 };
 
-export function refusalResponse(projectId: ProjectId, event: ReplayRefused): RefusalResponse {
+export function refusalResponse(projectId: ProjectId, event: ControlRefused): RefusalResponse {
   return {
     v: 1,
     projectId,
-    requestId: event.payload.requestId,
+    ...(event.payload.requestId && { requestId: event.payload.requestId }),
     type: event.type,
     eventId: event.id,
     outcome: { code: event.payload.reason },
@@ -139,7 +140,12 @@ export function inspectCancellationClaim(
     const { projectId } = history;
     if (claim.kind === "replay") {
       const refusal = history.refused.get(claim.refusalId);
-      if (!refusal || refusal.payload.requestId !== requestId || refusal.payload.keyId !== keyId)
+      if (
+        !refusal ||
+        refusal.payload.reason !== "nonce_reused" ||
+        refusal.payload.requestId !== requestId ||
+        refusal.payload.keyId !== keyId
+      )
         return { kind: "unavailable" };
       return {
         kind: "refused",

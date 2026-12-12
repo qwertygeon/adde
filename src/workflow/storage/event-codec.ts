@@ -92,10 +92,12 @@ function ordinarySource(
   }
 }
 
+export type EventReadMode = "ordinary" | "with_cancellations" | "with_refusals";
+
 export function validateEvent(
   input: unknown,
   expectedProjectId: ProjectId,
-  mode: "ordinary" | "with_cancellations",
+  mode: EventReadMode,
   tokens?: IntegerTokens,
 ): Result<StoredWorkflowEvent, EventCodecError> {
   const envelope = record(input, ENVELOPE_KEYS);
@@ -109,7 +111,7 @@ export function validateEvent(
     type !== "work_created" &&
     type !== "work_planning_started" &&
     type !== "store_set_initialized" &&
-    (mode !== "with_cancellations" || !isCancellationType(type))
+    ((mode !== "with_cancellations" && mode !== "with_refusals") || !isCancellationType(type))
   ) {
     return err(typeof type === "string" ? "unsupported_event_type" : "invalid_envelope");
   }
@@ -176,7 +178,14 @@ export function validateEvent(
   };
   const rawPayload = envelope["payload"];
   if (isCancellationType(type)) {
-    return cancellationFields(type, common, envelope["workId"], rawPayload, tokens);
+    return cancellationFields(
+      type,
+      common,
+      envelope["workId"],
+      rawPayload,
+      tokens,
+      mode === "with_refusals" ? 4 : undefined,
+    );
   }
   if (type === "store_set_initialized") {
     if (envelope["workId"] !== undefined) return err("invalid_envelope");
@@ -230,7 +239,7 @@ export function validateEvent(
 export function decodeStoredEvent(
   text: string,
   expectedProjectId: ProjectId,
-  mode: "ordinary" | "with_cancellations" = "ordinary",
+  mode: EventReadMode = "ordinary",
 ): Result<StoredWorkflowEvent, EventCodecError> {
   const parsed = parseJsonTokens(text);
   if (!parsed) return err("invalid_json");

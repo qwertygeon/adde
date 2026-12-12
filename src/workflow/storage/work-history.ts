@@ -6,7 +6,7 @@ import {
   type WorkId,
 } from "../domain/index.js";
 import { cancellationFold, type CancellationRecords } from "./cancellation-fold.js";
-import type { StoredWorkflowEvent } from "./event-codec.js";
+import type { EventReadMode, StoredWorkflowEvent } from "./event-codec.js";
 import { scanEventLog, type VerifiedEventCommit } from "./event-log.js";
 import { fail } from "./store-files.js";
 
@@ -55,7 +55,7 @@ function validatedCommits(
   bytes: Uint8Array,
   projectId: ProjectId,
   storeSetId: string,
-  mode: "ordinary" | "with_cancellations",
+  mode: EventReadMode,
 ): readonly VerifiedEventCommit[] {
   const scan = scanEventLog(bytes, projectId, mode);
   if (scan.issue) fail(scan.issue.code);
@@ -72,10 +72,15 @@ function validatedCommits(
   return scan.commits;
 }
 
-type ReadMode = "ordinary" | "claims" | "with_cancellations" | "queue";
+type InterchangeMode = "ordinary" | "claims" | "with_cancellations";
+type ReadMode = InterchangeMode | 3 | 4;
 
 // A control observation does not advance a Work. Rebuild lagging projections with the same fold.
-function fold(commits: readonly VerifiedEventCommit[], position: number, mode: ReadMode) {
+function fold(
+  commits: readonly VerifiedEventCommit[],
+  position: number,
+  mode: InterchangeMode | "queue",
+) {
   const works = new Map<WorkId, StoredWork>();
   const cancellations = cancellationFold(mode === "queue" ? "queue" : "interchange");
   let end = 0;
@@ -112,7 +117,7 @@ export function readHistory(
     bytes,
     projectId,
     storeSetId,
-    mode === "ordinary" ? "ordinary" : "with_cancellations",
+    mode === "ordinary" ? "ordinary" : mode === 4 ? "with_refusals" : "with_cancellations",
   );
   const events = commits.flatMap((c) => c.events);
   return {
@@ -120,7 +125,7 @@ export function readHistory(
     storeSetId,
     events,
     commits,
-    ...fold(commits, events.length - 1, mode),
+    ...fold(commits, events.length - 1, mode === 3 || mode === 4 ? "queue" : mode),
   };
 }
 
@@ -132,12 +137,7 @@ export function readQueueHistory(
     readonly queueFormat?: 3 | 4;
   },
 ) {
-  return readHistory(
-    bytes,
-    base.projectId,
-    base.storeSetId,
-    base.queueFormat !== undefined ? "queue" : "ordinary",
-  );
+  return readHistory(bytes, base.projectId, base.storeSetId, base.queueFormat ?? "ordinary");
 }
 
 /** A projection cursor must be the last event of a complete commit, including during repair. */

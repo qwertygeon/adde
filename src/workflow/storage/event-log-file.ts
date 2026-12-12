@@ -15,6 +15,7 @@ import {
   type ProjectId,
   type Result,
 } from "../domain/index.js";
+import type { EventReadMode } from "./event-codec.js";
 import { scanEventLog, type VerifiedEventCommit } from "./event-log.js";
 import {
   acquireStoreWriterLease,
@@ -64,6 +65,7 @@ export type EventLogFileError =
   | "base_mismatch"
   | "log_open_failed"
   | "log_read_failed"
+  | "queue_read_failed"
   | "append_uncertain"
   | "sync_failed";
 
@@ -135,7 +137,7 @@ function positiveSize(value: number): boolean {
 function completeCommits(
   bytes: Buffer,
   project: ProjectId,
-  mode: "ordinary" | "with_cancellations",
+  mode: EventReadMode,
 ): readonly VerifiedEventCommit[] | undefined {
   const scan = scanEventLog(bytes, project, mode);
   if (scan.issue === null && scan.interruptedLine === null && scan.verifiedEnd === bytes.length) {
@@ -273,6 +275,22 @@ type AppendTarget =
   | { readonly kind: "completeInitialization" }
   | { readonly kind: "recoverOrdinary"; readonly base: EventLogAnchor };
 
+function readMode(
+  queue?: DatabaseSync,
+): Result<EventReadMode, "invalid_commit" | "queue_read_failed"> {
+  if (!queue) return ok("ordinary");
+  // Select the syntax for the initial scan. Before changing the file,
+  // permitsControlAppend also verifies the store, the format and the exact intent.
+  try {
+    const version = queue.prepare("PRAGMA main.user_version").get()?.["user_version"];
+    if (version === 3 || version === 3n) return ok("with_cancellations");
+    if (version === 4 || version === 4n) return ok("with_refusals");
+    return err("invalid_commit");
+  } catch {
+    return err("queue_read_failed");
+  }
+}
+
 async function appendToDisk(
   context: AppendContext,
   bytes: Buffer,
@@ -284,7 +302,9 @@ async function appendToDisk(
   const completing = target.kind === "completeInitialization";
   const recovering = target.kind === "recoverOrdinary";
   const base = completing ? null : target.base;
-  const mode = controlQueue === undefined ? "ordinary" : "with_cancellations";
+  const format = readMode(controlQueue);
+  if (!format.ok) return format;
+  const mode = format.value;
   if (controlQueue !== undefined && !base) return err("invalid_commit");
   const commits = completeCommits(bytes, options.projectId, mode);
   const next = commits?.[0];

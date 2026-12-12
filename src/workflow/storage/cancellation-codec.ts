@@ -10,6 +10,7 @@ import {
   type WorkflowEventEnvelope,
 } from "../domain/index.js";
 import type { IntegerTokens } from "../strict-json.js";
+import { ingressRefusal, type IngressRefusal } from "./control-refusal.js";
 import { entity, exactInteger, record } from "./event-fields.js";
 import type { EventCodecError } from "./event-codec.js";
 
@@ -74,8 +75,16 @@ export type ReplayRefused = Control<
   "control_request_refused",
   RequestKey & { readonly reason: "nonce_reused" }
 >;
+export type IngressRefused = Control<"control_request_refused", IngressRefusal>;
+export type ControlRefused = ReplayRefused | IngressRefused;
+
+export function isIngressRefused(
+  event: CancellationAccepted | ControlRefused,
+): event is IngressRefused {
+  return event.type === "control_request_refused" && event.payload.reason !== "nonce_reused";
+}
 export type CancellationEvent =
-  CancellationAccepted | CancellationEffect | CancellationCompleted | ReplayRefused;
+  CancellationAccepted | CancellationEffect | CancellationCompleted | ControlRefused;
 
 export function isCancellationType(value: unknown): value is CancellationEvent["type"] {
   return (
@@ -140,6 +149,7 @@ export function cancellationFields(
   rawWork: unknown,
   payload: unknown,
   tokens?: IntegerTokens,
+  queueFormat?: 3 | 4,
 ): Result<CancellationEvent, EventCodecError> {
   if (common.commit.count !== 1) return err("invalid_commit_position");
   if (
@@ -159,6 +169,14 @@ export function cancellationFields(
     );
     const requestId = entity("controlRequest", obj?.["requestId"]);
     const keyId = obj?.["keyId"];
+    if (queueFormat === 4 && type === "control_request_refused") {
+      // Extend only the valid cases. Malformed and replay records keep the original checks below.
+      const refusal = ingressRefusal(obj);
+      if (refusal) {
+        if (common.correlationId !== common.id) return err("invalid_envelope");
+        return ok({ ...base, type, payload: refusal });
+      }
+    }
     if (!obj || !requestId || !isControlKeyId(keyId)) return err("invalid_payload");
     if (type === "control_request_refused") {
       if (common.correlationId !== common.id) return err("invalid_envelope");

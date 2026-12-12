@@ -3,7 +3,13 @@ import type { DatabaseSync } from "node:sqlite";
 import { isControlKeyId, isControlNonce } from "../control/envelope.js";
 import { MAX_CONTROL_SKEW_MS, retainNonceThrough } from "../control/verify.js";
 import { parseUtcInstant, type UtcInstant, type WorkId } from "../domain/index.js";
-import type { CancellationAccepted, ReplayRefused } from "./cancellation-codec.js";
+import {
+  isIngressRefused,
+  type CancellationAccepted,
+  type ControlRefused,
+  type IngressRefused,
+  type ReplayRefused,
+} from "./cancellation-codec.js";
 import { entity, record } from "./event-fields.js";
 import { fail } from "./store-files.js";
 import { one } from "./store-schema.js";
@@ -15,7 +21,7 @@ export function isDeliveryState(value: unknown): value is DeliveryState {
   return value === "waiting" || value === "published" || value === "collected";
 }
 
-type ClaimEvent = CancellationAccepted | ReplayRefused;
+type ClaimEvent = CancellationAccepted | ControlRefused;
 
 /** Transient evidence in the queue intent. Neither the request bytes nor the key are retained. */
 export interface ClaimMutation {
@@ -25,11 +31,18 @@ export interface ClaimMutation {
   readonly requestedAt: UtcInstant;
   readonly skewMs: number;
 }
-export interface PendingClaim {
-  readonly event: ClaimEvent;
-  readonly input: ClaimMutation;
-  readonly retainThroughMs: number;
-}
+export type PendingClaim =
+  | {
+      readonly kind: "verified";
+      readonly event: CancellationAccepted | ReplayRefused;
+      readonly input: ClaimMutation;
+      readonly retainThroughMs: number;
+    }
+  | {
+      readonly kind: "refused";
+      readonly event: IngressRefused;
+      readonly input: Pick<ClaimMutation, "submissionId">;
+    };
 
 export function validSubmissionId(id: unknown): id is string {
   return typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id);
@@ -44,6 +57,11 @@ function instant(value: unknown) {
 
 /** Reparse the durable mutation and require the same time window even if settings changed. */
 export function pendingClaim(event: ClaimEvent, raw: unknown): PendingClaim {
+  if (isIngressRefused(event)) {
+    const submissionId = record(raw, ["submissionId"])?.["submissionId"];
+    if (!validSubmissionId(submissionId)) fail("store_set_diverged");
+    return { kind: "refused", event, input: { submissionId } };
+  }
   const data = record(raw, ["submissionId", "target", "nonce", "requestedAt", "skewMs"]);
   const submissionId = data?.["submissionId"];
   const target = entity("work", data?.["target"]);
@@ -65,6 +83,7 @@ export function pendingClaim(event: ClaimEvent, raw: unknown): PendingClaim {
   )
     fail("store_set_diverged");
   return {
+    kind: "verified",
     event,
     input: { submissionId, target, nonce, requestedAt, skewMs },
     retainThroughMs: retainNonceThrough(now, at, skewMs),
@@ -80,9 +99,10 @@ export function requireUnusedSubmission(db: DatabaseSync, submissionId: string) 
 }
 
 export function requireClaimSlot(db: DatabaseSync, claim: PendingClaim) {
+  requireUnusedSubmission(db, claim.input.submissionId);
+  if (claim.kind === "refused") return;
   const { event, input } = claim;
   const { keyId } = event.payload;
-  requireUnusedSubmission(db, input.submissionId);
   if (!db.prepare("SELECT 1 FROM main.control_keys WHERE key_id=?").get(keyId))
     fail("store_set_diverged");
   const used = !!db
@@ -110,15 +130,20 @@ export function controlDigest(db: DatabaseSync, history?: WorkHistory): string |
   const hash = createHash("sha256");
   const records = history?.cancellations;
   if (history && history.cancellations.refused.size) {
-    // This storage version can refuse a replay only after accepting a request under the same key.
+    // Only replays require an earlier acceptance under the same key.
     const usedKeys = new Set<string>();
     for (const event of history.events) {
       if (event.type === "control_request_accepted") usedKeys.add(event.payload.keyId);
-      if (event.type === "control_request_refused" && !usedKeys.has(event.payload.keyId))
+      if (
+        event.type === "control_request_refused" &&
+        event.payload.reason === "nonce_reused" &&
+        !usedKeys.has(event.payload.keyId)
+      )
         fail("store_set_diverged");
     }
   }
   let originals = 0,
+    refusals = 0,
     replays = 0;
   for (const row of db.prepare(EVIDENCE).iterate()) {
     const id = entity("event", row["event_id"]);
@@ -154,10 +179,16 @@ export function controlDigest(db: DatabaseSync, history?: WorkHistory): string |
         )
           fail("store_set_diverged");
       }
-    } else if (row["kind"] === "replay") {
-      replays++;
-      if (row["owner"] !== null || (records && !records.refused.has(id)))
-        fail("store_set_diverged");
+    } else if (row["kind"] === "replay" || row["kind"] === "refused") {
+      const replay = row["kind"] === "replay";
+      if (replay) replays++;
+      else refusals++;
+      if (row["owner"] !== null) fail("store_set_diverged");
+      if (records) {
+        const event = records.refused.get(id);
+        if (!event || (event.payload.reason === "nonce_reused") !== replay)
+          fail("store_set_diverged");
+      }
     } else fail("store_set_diverged");
     // Fixed column order. All accepted text is bounded ASCII, and the retention value is a safe integer.
     hash.update(JSON.stringify(Object.values(row))).update("\n");
@@ -170,11 +201,12 @@ export function controlDigest(db: DatabaseSync, history?: WorkHistory): string |
   if (
     counts?.["windows"] !== BigInt(originals) ||
     counts["nonces"] !== BigInt(originals) ||
-    (records && (records.accepted.size !== originals || records.refused.size !== replays)) ||
+    (records &&
+      (records.accepted.size !== originals || records.refused.size !== replays + refusals)) ||
     (replays > 0 && originals === 0)
   )
     fail("store_set_diverged");
-  return originals === 0 ? null : hash.digest("hex");
+  return originals + refusals === 0 ? null : hash.digest("hex");
 }
 
 // The queue cursor remains at the prior commit while the log is being flushed.
@@ -224,13 +256,18 @@ export function verifiedControlDigest(db: DatabaseSync, history?: WorkHistory) {
 }
 
 export function insertClaim(db: DatabaseSync, claim: PendingClaim, history: WorkHistory) {
-  const { event, input, retainThroughMs } = claim;
-  const original = event.type === "control_request_accepted";
+  const kind =
+    claim.kind === "refused"
+      ? "refused"
+      : claim.event.type === "control_request_accepted"
+        ? "original"
+        : "replay";
   db.prepare(
     `INSERT INTO main.control_submissions(submission_id,event_id,kind,delivery)
       VALUES(?,?,?,'waiting')`,
-  ).run(input.submissionId, event.id, original ? "original" : "replay");
-  if (original) {
+  ).run(claim.input.submissionId, claim.event.id, kind);
+  if (claim.kind === "verified" && claim.event.type === "control_request_accepted") {
+    const { event, input, retainThroughMs } = claim;
     const { keyId, requestId } = event.payload;
     db.prepare(
       `INSERT INTO main.control_nonces(key_id,nonce,request_id,consumed_at)

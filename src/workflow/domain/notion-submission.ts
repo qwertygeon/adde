@@ -88,7 +88,8 @@ export function notionDraftObjective(receiptId: string) {
   return "Review the registered instruction in receipt " + receiptId;
 }
 
-export type NotionDraft = CreateWorkCommand & {
+export type NotionDraft = Omit<CreateWorkCommand, "kind" | "source"> & {
+  readonly kind: "notion_draft";
   readonly source: { readonly kind: "notion_submission"; readonly receiptId: string };
 };
 const drafts = new WeakSet<object>();
@@ -122,7 +123,7 @@ export function notionDraft(
     return;
   const receiptId = notionReceiptId(projectId, row);
   const command: NotionDraft = Object.freeze({
-    kind: "create_work",
+    kind: "notion_draft",
     projectId,
     meta: Object.freeze({ now: row.receivedAt, actorSource: "adde_self" as const }),
     title: NOTION_DRAFT_TITLE,

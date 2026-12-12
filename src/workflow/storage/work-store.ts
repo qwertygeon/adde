@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import {
-  createNotionWork,
+  createWork,
   type DomainDeps,
   isEngineCommit,
   ok,
@@ -323,7 +323,7 @@ export async function publishNotionDraft(
   if (!request || request.projectId !== store.base.projectId) fail("invalid_submission");
   const input = parseSubmission(submission);
 
-  const created = createNotionWork(deps, request);
+  const created = createWork(deps, request);
   if (created.kind !== "committed") fail("invalid_submission");
   const { commit } = created;
   const first = commit.events[0];

@@ -3,7 +3,7 @@
  * 파생 Work 상태 이벤트는 여기서 만들지 않는다(엔진이 커밋 파이프라인에서 붙인다).
  */
 import type { WorkAggregate } from "./aggregate.js";
-import { isNotionDraft } from "./notion-submission.js";
+import type { NotionDraft } from "./notion-submission.js";
 import { nextEntityId } from "./ids.js";
 import type { CreateWorkCommand, WorkCommand } from "./commands.js";
 import type { DecidedEvent } from "./events.js";
@@ -41,12 +41,19 @@ function rejectNotInTable(): CommandRejection {
 }
 
 /** 회차 Work 는 정의 회차의 materialize 만 만든다 — 명령 경로의 `definition_occurrence` 는 거절한다. */
-export function decideCreateWork(deps: DomainDeps, command: CreateWorkCommand): WorkDecideOutcome {
+export function decideCreateWork(
+  deps: DomainDeps,
+  command: CreateWorkCommand | NotionDraft,
+): WorkDecideOutcome {
   if (!isPlainRecord(command.source)) return rejected(rejectInvalidInput("work_source_malformed"));
   if (command.source.kind === "definition_occurrence") {
     return rejected(rejectInvalidInput("definition_occurrence_by_materialization_only"));
   }
-  if (!isCommandWorkSource(command.source) && !isNotionDraft(command))
+  if (
+    command.kind === "notion_draft"
+      ? command.source.kind !== "notion_submission"
+      : !isCommandWorkSource(command.source)
+  )
     return rejected(rejectInvalidInput("work_source_malformed"));
   const workId = nextEntityId(deps.ids, "work");
   const correlationId = command.correlationId ?? workId;

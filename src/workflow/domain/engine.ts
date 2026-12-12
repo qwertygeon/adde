@@ -361,21 +361,26 @@ function invalidInput(detail?: string): {
  * Work 생성. 명령을 정규 JSON 동결 사본으로 한 번 뜨고 최상위·meta 형을 본 뒤 그 사본으로 판정한다 — 형
  * 위반은 커밋 없는 invalid_input 이다. 결과의 커밋은 표식·동결된다.
  */
-export function createWork(deps: DomainDeps, received: CreateWorkCommand): CommandOutcome {
+export function createWork(
+  deps: DomainDeps,
+  received: CreateWorkCommand | NotionDraft,
+): CommandOutcome {
+  // Only the reader's frozen draft carries this identity. Validate its canonical
+  // copy like every other input, never a caller's assertion of provenance.
+  const verified = isNotionDraft(received);
   const copied = copyEntry(received);
-  if (!copied.ok || !isPlainRecord(copied.value) || !isCommandMetaShape(copied.value.meta)) {
+  if (
+    !copied.ok ||
+    !isPlainRecord(copied.value) ||
+    !isCommandMetaShape(copied.value.meta) ||
+    copied.value.kind !== (verified ? "notion_draft" : "create_work")
+  ) {
     return sealOutcome(invalidInput());
   }
   return sealOutcome(createWorkOn(deps, withCanonicalNow(copied.value)));
 }
 
-/** A daemon-verified submission cannot be reconstructed from external command fields. */
-export function createNotionWork(deps: DomainDeps, request: NotionDraft): CommandOutcome {
-  if (!isNotionDraft(request)) return sealOutcome(invalidInput());
-  return sealOutcome(createWorkOn(deps, request));
-}
-
-function createWorkOn(deps: DomainDeps, command: CreateWorkCommand): CommandOutcome {
+function createWorkOn(deps: DomainDeps, command: CreateWorkCommand | NotionDraft): CommandOutcome {
   const decided = decideCreateWork(deps, command);
   if (decided.kind === "rejected") return { kind: "rejected", rejection: decided.rejection };
   const { commit, aggregate } = assembleCommit(deps, undefined, decided.events, {

@@ -2,7 +2,6 @@ import { appendFile, readFile, rename, readdir } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import {
   contentHashOf,
-  createNotionWork,
   createWork,
   executeCommand,
   notionDraft,
@@ -306,12 +305,12 @@ describe("only the verified intake may persist a Notion draft", () => {
     const request = notionDraft(registration, source.receipt);
     if (!request) throw Error("missing initial proof");
     const deps = testDeps("Copy");
-    expect(createWork(deps, request).kind).toBe("rejected");
-    expect(createNotionWork(deps, { ...request }).kind).toBe("rejected");
-    expect(createNotionWork(deps, JSON.parse(JSON.stringify(request)) as typeof request).kind).toBe(
+    expect(createWork(deps, { ...request, kind: "create_work" }).kind).toBe("rejected");
+    expect(createWork(deps, { ...request }).kind).toBe("rejected");
+    expect(createWork(deps, JSON.parse(JSON.stringify(request)) as typeof request).kind).toBe(
       "rejected",
     );
-    const { commit } = mustCommit(createNotionWork(deps, request));
+    const { commit } = mustCommit(createWork(deps, request));
     const empty = await notionFixture(t);
     const basis = await empty.read();
     const before = await readFile(empty.log);

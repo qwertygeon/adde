@@ -1,6 +1,6 @@
 import { constants as bufferConstants } from "node:buffer";
 import { createHash } from "node:crypto";
-import type { DatabaseSync, SQLInputValue, SQLOutputValue } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import {
   canonicalJson,
   parseEntityId,
@@ -15,6 +15,19 @@ import {
 import type { EventLogAnchor } from "./event-log-file.js";
 import { scanEventLog } from "./event-log.js";
 
+import { fail, sqliteResult } from "./store-db-error.js";
+import {
+  SCHEMA_VERSION,
+  schemaVersion,
+  transaction,
+  createSchema,
+  withinTransaction,
+  one,
+} from "./store-schema.js";
+import { hasObservation, insertObservation } from "./store-observations.js";
+export { StoreInitializationDbError } from "./store-db-error.js";
+export { configureInitializationDb } from "./store-schema.js";
+
 export interface InitialStoreIntent {
   readonly projectId: ProjectId;
   readonly storeSetId: string;
@@ -25,16 +38,6 @@ export interface InitialStoreIntent {
 }
 
 export type InitializationLogFailure = "log_unflushable" | "log_io_uncertain";
-type InitializationDbRole = "queue" | "projection";
-type InitializationDbErrorCode =
-  "unsupported_schema" | "invalid_initialization_state" | "sqlite_configuration_failed";
-
-export class StoreInitializationDbError extends Error {
-  constructor(readonly code: InitializationDbErrorCode) {
-    super(code);
-    this.name = "StoreInitializationDbError";
-  }
-}
 
 type InitializationIdentity = Pick<InitialStoreIntent, "projectId" | "storeSetId" | "eventId">;
 export type InitializationQueueState =
@@ -53,183 +56,6 @@ export type InitializationProjectionState =
       readonly commitId: CommitId;
       readonly position: 0;
     });
-
-const SCHEMA_VERSION = 1;
-
-const SCHEMAS = {
-  queue: {
-    applicationId: 0x41444451,
-    tables: {
-      commit_intents: `CREATE TABLE commit_intents (
-        commit_id TEXT PRIMARY KEY,
-        singleton INTEGER NOT NULL UNIQUE CHECK (singleton = 1) REFERENCES queue_meta(singleton),
-        event_id TEXT NOT NULL,
-        events_json TEXT NOT NULL,
-        mutations_json TEXT NOT NULL,
-        preconditions_json TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        prepared_log BLOB NOT NULL CHECK (length(prepared_log) > 0),
-        log_failure TEXT CHECK (log_failure IN ('log_unflushable', 'log_io_uncertain'))
-      ) STRICT`,
-      queue_meta: `CREATE TABLE queue_meta (
-        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-        project_id TEXT NOT NULL,
-        store_set_id TEXT NOT NULL,
-        last_applied_event_id TEXT,
-        last_applied_commit_id TEXT,
-        last_applied_event_position INTEGER CHECK (last_applied_event_position = 0),
-        last_append_end INTEGER NOT NULL CHECK (last_append_end >= 0),
-        last_append_sha256 TEXT,
-        last_append_identity TEXT,
-        disabled_at TEXT,
-        disabled_reason TEXT,
-        restore_detected_at TEXT
-      ) STRICT`,
-    },
-  },
-  projection: {
-    applicationId: 0x41444450,
-    tables: {
-      projection_meta: `CREATE TABLE projection_meta (
-        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-        schema_version INTEGER NOT NULL CHECK (schema_version = 1),
-        project_id TEXT NOT NULL,
-        store_set_id TEXT NOT NULL,
-        last_event_id TEXT NOT NULL,
-        last_event_position INTEGER NOT NULL CHECK (last_event_position = 0),
-        last_commit_id TEXT NOT NULL,
-        disabled_at TEXT,
-        disabled_reason TEXT,
-        rebuilt_at TEXT,
-        rebuild_scope TEXT
-      ) STRICT`,
-    },
-  },
-} as const;
-
-type Row = Record<string, SQLOutputValue>;
-
-function fail(code: InitializationDbErrorCode = "invalid_initialization_state"): never {
-  throw new StoreInitializationDbError(code);
-}
-
-function sqliteResult<T>(code: InitializationDbErrorCode, operation: () => T): T {
-  try {
-    return operation();
-  } catch (error) {
-    if (error instanceof StoreInitializationDbError) throw error;
-    fail(code);
-  }
-}
-
-function statement(db: DatabaseSync, sql: string) {
-  const query = db.prepare(sql);
-  query.setReadBigInts(true);
-  return query;
-}
-
-function one(db: DatabaseSync, sql: string, ...params: SQLInputValue[]): Row | undefined {
-  const rows = statement(db, sql).all(...params);
-  if (rows.length > 1) fail();
-  return rows[0];
-}
-
-function schemaVersion(db: DatabaseSync, role: InitializationDbRole): 0 | 1 {
-  const version = statement(db, "PRAGMA user_version").get()?.["user_version"];
-  const applicationId = statement(db, "PRAGMA application_id").get()?.["application_id"];
-  const schema = SCHEMAS[role];
-  const tables = Object.entries(schema.tables);
-  const actual = db
-    .prepare(
-      `SELECT type, name, CASE WHEN length(sql) <= 4096 THEN sql END AS sql
-       FROM sqlite_schema WHERE substr(name, 1, 7) <> 'sqlite_' ORDER BY name LIMIT 3`,
-    )
-    .all();
-  if (version === 0n && applicationId === 0n && actual.length === 0) return 0;
-  if (
-    version !== BigInt(SCHEMA_VERSION) ||
-    applicationId !== BigInt(schema.applicationId) ||
-    actual.length !== tables.length ||
-    !tables.every(([name, sql], index) => {
-      const table = actual[index];
-      return table?.["type"] === "table" && table["name"] === name && table["sql"] === sql;
-    })
-  ) {
-    fail("unsupported_schema");
-  }
-  return SCHEMA_VERSION;
-}
-
-function createSchema(db: DatabaseSync, role: InitializationDbRole): void {
-  const schema = SCHEMAS[role];
-  for (const table of Object.values(schema.tables)) db.exec(table);
-  db.exec(`PRAGMA application_id = ${schema.applicationId}`);
-  db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-}
-
-/** Configure an already approved writable connection. Readbacks verify settings for this connection. */
-export function configureInitializationDb(db: DatabaseSync, role: InitializationDbRole): void {
-  sqliteResult("sqlite_configuration_failed", () => {
-    schemaVersion(db, role);
-    if (db.prepare("PRAGMA journal_mode = WAL").get()?.["journal_mode"] !== "wal") {
-      fail("sqlite_configuration_failed");
-    }
-    db.exec(role === "queue" ? "PRAGMA synchronous = FULL" : "PRAGMA synchronous = NORMAL");
-    if (role === "queue" && process.platform === "darwin") {
-      db.exec("PRAGMA fullfsync = ON");
-      db.exec("PRAGMA checkpoint_fullfsync = ON");
-    }
-    verifyWriteSettings(db, role);
-  });
-}
-
-function verifyWriteSettings(db: DatabaseSync, role: InitializationDbRole): void {
-  if (
-    db.prepare("PRAGMA journal_mode").get()?.["journal_mode"] !== "wal" ||
-    statement(db, "PRAGMA synchronous").get()?.["synchronous"] !== (role === "queue" ? 2n : 1n) ||
-    (role === "queue" &&
-      process.platform === "darwin" &&
-      (statement(db, "PRAGMA fullfsync").get()?.["fullfsync"] !== 1n ||
-        statement(db, "PRAGMA checkpoint_fullfsync").get()?.["checkpoint_fullfsync"] !== 1n))
-  ) {
-    fail("sqlite_configuration_failed");
-  }
-}
-
-function withinTransaction<T>(
-  db: DatabaseSync,
-  begin: "BEGIN" | "BEGIN IMMEDIATE",
-  operation: () => T,
-): T {
-  db.exec(begin);
-  try {
-    const result = operation();
-    db.exec("COMMIT");
-    return result;
-  } catch (error) {
-    try {
-      db.exec("ROLLBACK");
-    } catch {
-      console.warn("workflow_initialization_sqlite_rollback_failed");
-    }
-    throw error;
-  }
-}
-
-function transaction(
-  db: DatabaseSync,
-  role: InitializationDbRole,
-  operation: (version: 0 | 1) => void,
-): void {
-  sqliteResult("invalid_initialization_state", () => {
-    const version = schemaVersion(db, role);
-    verifyWriteSettings(db, role);
-    withinTransaction(db, "BEGIN IMMEDIATE", () => {
-      if (schemaVersion(db, role) !== version) fail();
-      operation(version);
-    });
-  });
-}
 
 function string(value: unknown): string {
   if (typeof value !== "string" || value.length === 0) fail();
@@ -259,7 +85,7 @@ function sha256(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function validateIntent(intent: InitialStoreIntent): string {
+function initialEvent(intent: InitialStoreIntent) {
   if (!(intent.bytes instanceof Uint8Array)) fail();
   requireByteLength(intent.bytes.length);
   const scan = scanEventLog(intent.bytes, intent.projectId);
@@ -279,7 +105,15 @@ function validateIntent(intent: InitialStoreIntent): string {
   ) {
     fail();
   }
-  return parsed(canonicalJson([event]));
+  return event;
+}
+
+function validateIntent(intent: InitialStoreIntent): string {
+  return parsed(canonicalJson([initialEvent(intent)]));
+}
+
+export function insertInitialObservation(db: DatabaseSync, intent: InitialStoreIntent): void {
+  insertObservation(db, initialEvent(intent), 0);
 }
 
 function validateAnchor(intent: InitialStoreIntent, anchor: EventLogAnchor): void {
@@ -293,7 +127,19 @@ function validateAnchor(intent: InitialStoreIntent, anchor: EventLogAnchor): voi
   string(anchor.identity);
 }
 
-function readQueue(db: DatabaseSync, maxIntentBytes: number): InitializationQueueState {
+export function readQueue(db: DatabaseSync, maxIntentBytes: number): InitializationQueueState {
+  if (
+    schemaVersion(db, "queue") === SCHEMA_VERSION &&
+    db
+      .prepare(
+        `SELECT 1 WHERE
+      EXISTS (SELECT 1 FROM queue_meta WHERE receipt_sha256 IS NOT NULL)
+      OR EXISTS (SELECT 1 FROM work_receipts) OR EXISTS (SELECT 1 FROM work_submission_aliases)
+      OR EXISTS (SELECT 1 FROM work_submission_conflicts)`,
+      )
+      .get()
+  )
+    fail();
   const metadata = one(
     db,
     `SELECT singleton, project_id, store_set_id, last_applied_event_id, last_applied_commit_id,
@@ -386,7 +232,11 @@ export function readInitializationQueue(
   );
 }
 
-function readProjection(db: DatabaseSync): InitializationProjectionState {
+export function readProjection(
+  db: DatabaseSync,
+  intent?: InitialStoreIntent,
+): InitializationProjectionState {
+  const version = schemaVersion(db, "projection");
   const record = one(
     db,
     `SELECT singleton, schema_version, project_id, store_set_id, last_event_id,
@@ -395,10 +245,16 @@ function readProjection(db: DatabaseSync): InitializationProjectionState {
        AND rebuild_scope IS NULL AS initial
      FROM projection_meta LIMIT 2`,
   );
+  if (version === SCHEMA_VERSION) {
+    const count = one(db, "SELECT count(*) AS n FROM event_observations");
+    if (count?.["n"] !== (record ? 1n : 0n) || db.prepare("SELECT 1 FROM works LIMIT 1").get())
+      fail();
+    if (record && intent && !hasObservation(db, initialEvent(intent), 0)) fail();
+  }
   if (!record) return { kind: "empty" };
   if (
     record["singleton"] !== 1n ||
-    record["schema_version"] !== BigInt(SCHEMA_VERSION) ||
+    record["schema_version"] !== BigInt(version) ||
     record["last_event_position"] !== 0n ||
     record["initial"] !== 1n
   ) {
@@ -414,10 +270,13 @@ function readProjection(db: DatabaseSync): InitializationProjectionState {
   };
 }
 
-export function readInitializationProjection(db: DatabaseSync): InitializationProjectionState {
+export function readInitializationProjection(
+  db: DatabaseSync,
+  intent?: InitialStoreIntent,
+): InitializationProjectionState {
   return sqliteResult("invalid_initialization_state", () =>
     withinTransaction(db, "BEGIN", () =>
-      schemaVersion(db, "projection") === 0 ? { kind: "empty" } : readProjection(db),
+      schemaVersion(db, "projection") === 0 ? { kind: "empty" } : readProjection(db, intent),
     ),
   );
 }
@@ -456,7 +315,7 @@ export function applyInitializationProjection(
   validateAnchor(intent, anchor);
   transaction(db, "projection", (version) => {
     if (version !== SCHEMA_VERSION) fail();
-    const projection = readProjection(db);
+    const projection = readProjection(db, intent);
     if (projection.kind === "applied") {
       if (
         projection.projectId !== intent.projectId ||
@@ -474,6 +333,7 @@ export function applyInitializationProjection(
          last_event_id, last_event_position, last_commit_id
        ) VALUES (1, ?, ?, ?, ?, 0, ?)`,
     ).run(SCHEMA_VERSION, intent.projectId, intent.storeSetId, intent.eventId, intent.commitId);
+    insertInitialObservation(db, intent);
   });
 }
 

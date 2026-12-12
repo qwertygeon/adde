@@ -23,7 +23,10 @@ export interface WorkHistory {
 }
 
 /** Validate the limited transition set before passing a complete commit to the trusted fold. */
-function applyCommit(works: Map<WorkId, StoredWork>, commit: VerifiedEventCommit): void {
+export function applyOrdinaryCommit(
+  works: Map<WorkId, StoredWork>,
+  commit: VerifiedEventCommit,
+): void {
   const first = commit.events[0];
   if (!first || first.type === "store_set_initialized" || !first.workId) fail("invalid_work_state");
   const current = works.get(first.workId);
@@ -31,7 +34,7 @@ function applyCommit(works: Map<WorkId, StoredWork>, commit: VerifiedEventCommit
   let draft = current?.aggregate.work.state === "DRAFT";
   for (const event of commit.events) {
     if (
-      event.type === "store_set_initialized" ||
+      (event.type !== "work_created" && event.type !== "work_planning_started") ||
       event.workId !== first.workId ||
       event.correlationId !== (current?.aggregate.work.correlationId ?? first.correlationId)
     )
@@ -49,12 +52,13 @@ function applyCommit(works: Map<WorkId, StoredWork>, commit: VerifiedEventCommit
   works.set(first.workId, { aggregate, creationId: current?.creationId ?? commit.id });
 }
 
-export function readHistory(
+export function validatedCommits(
   bytes: Uint8Array,
   projectId: ProjectId,
   storeSetId: string,
-): WorkHistory {
-  const scan = scanEventLog(bytes, projectId);
+  mode: "ordinary" | "with_cancellations",
+): readonly VerifiedEventCommit[] {
+  const scan = scanEventLog(bytes, projectId, mode);
   if (scan.issue) fail(scan.issue.code);
   const initial = scan.commits[0];
   const first = initial?.events[0];
@@ -66,13 +70,22 @@ export function readHistory(
     first.payload.storeSetId !== storeSetId
   )
     fail("store_set_diverged");
+  return scan.commits;
+}
+
+export function readHistory(
+  bytes: Uint8Array,
+  projectId: ProjectId,
+  storeSetId: string,
+): WorkHistory {
+  const commits = validatedCommits(bytes, projectId, storeSetId, "ordinary");
   const works = new Map<WorkId, StoredWork>();
-  for (const commit of scan.commits.slice(1)) applyCommit(works, commit);
+  for (const commit of commits.slice(1)) applyOrdinaryCommit(works, commit);
   return {
     projectId,
     storeSetId,
-    events: scan.commits.flatMap((c) => c.events),
-    commits: scan.commits,
+    events: commits.flatMap((c) => c.events),
+    commits,
     works,
   };
 }
@@ -86,7 +99,7 @@ export function worksAt(history: WorkHistory, position: number): ReadonlyMap<Wor
     if (end === position) break;
     end += commit.events.length;
     if (end > position) fail("store_set_diverged");
-    applyCommit(works, commit);
+    applyOrdinaryCommit(works, commit);
   }
   if (end !== position) fail("store_set_diverged");
   return works;

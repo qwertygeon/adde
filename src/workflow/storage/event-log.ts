@@ -7,10 +7,12 @@ import {
   type ProjectId,
   type Result,
 } from "../domain/index.js";
-import type { BoundedEventJsonError } from "./bounded-event-json.js";
+import { boundedEventJson, type BoundedEventJsonError } from "./bounded-event-json.js";
+import { isCancellationType } from "./cancellation-codec.js";
 import {
   decodeStoredEvent,
   encodeStoredEvent,
+  validateEvent,
   type EventCodecError,
   type StoredWorkflowEvent,
 } from "./event-codec.js";
@@ -83,7 +85,11 @@ function checkMember(
 }
 
 /** Scan a project segment without folding or repairing it. Positions are UTF-8 bytes. */
-export function scanEventLog(bytes: Uint8Array, expectedProjectId: ProjectId): EventLogScan {
+export function scanEventLog(
+  bytes: Uint8Array,
+  expectedProjectId: ProjectId,
+  mode: "ordinary" | "with_cancellations" = "ordinary",
+): EventLogScan {
   const commits: VerifiedEventCommit[] = [];
   const seenCommits = new Set<CommitId>();
   const seenEvents = new Set<string>();
@@ -108,7 +114,7 @@ export function scanEventLog(bytes: Uint8Array, expectedProjectId: ProjectId): E
     } catch {
       return stop("invalid_utf8");
     }
-    const decoded = decodeStoredEvent(line, expectedProjectId);
+    const decoded = decodeStoredEvent(line, expectedProjectId, mode);
     if (!decoded.ok) return stop(decoded.error);
     const event = decoded.value;
     if (event.type === "store_set_initialized" && offset !== 0) {
@@ -178,4 +184,42 @@ export function prepareEventCommit(
   const first = pending[0];
   if (!first || pending.length !== first.commit.count) return err("incomplete_commit");
   return ok({ id: first.commit.id, bytes: Buffer.from(lines.join("\n") + "\n", "utf8") });
+}
+
+export interface CancellationWriteLimits extends EventWriteLimits {
+  readonly maxRefusalBytes: number;
+}
+
+/** A separate entry point keeps general Work writes on their original event set. */
+export function prepareCancellationCommit(
+  input: unknown,
+  expectedProjectId: ProjectId,
+  limits: CancellationWriteLimits,
+): Result<{ readonly id: CommitId; readonly bytes: Buffer }, EventLogError> {
+  if (typeof expectedProjectId !== "string" || !parseProjectId(expectedProjectId).ok)
+    return err("invalid_project_id");
+  const write = readWriteLimits(limits);
+  if (!write) return err("invalid_write_limits");
+  const maxRefusalBytes: unknown = Object.getOwnPropertyDescriptor(
+    limits,
+    "maxRefusalBytes",
+  )?.value;
+  if (!validLimit(maxRefusalBytes, 1)) return err("invalid_write_limits");
+  const event = validateEvent(input, expectedProjectId, "with_cancellations");
+  if (!event.ok) return event;
+  const value = event.value;
+  if (!isCancellationType(value.type)) return err("unsupported_event_type");
+  const refused =
+    value.type === "control_request_refused" ||
+    (value.type === "control_request_completed" && value.payload.outcome.kind === "rejected");
+  const refusalLimit = refused && maxRefusalBytes < write.maxLineBytes;
+  const encoded = boundedEventJson(value, {
+    maxLineBytes: refusalLimit ? maxRefusalBytes : write.maxLineBytes,
+    remainingCommitBytes: write.maxCommitBytes,
+    maxDepth: write.maxDepth,
+  });
+  if (!encoded.ok && refusalLimit && encoded.error === "event_bytes_exceeded")
+    return err("refusal_bytes_exceeded");
+  if (!encoded.ok) return encoded;
+  return ok({ id: value.commit.id, bytes: Buffer.from(encoded.value.line + "\n", "utf8") });
 }

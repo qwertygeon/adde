@@ -38,7 +38,7 @@ export function parseJsonTokens(text: string) {
       text,
       function (this: object, key: string, value: unknown, context?: { source: string }) {
         // Node 24 provides the original numeric token before its precision is lost.
-        if (typeof value === "number" && context && /^[1-9][0-9]*$/.test(context.source)) {
+        if (typeof value === "number" && context && /^(?:0|[1-9][0-9]*)$/.test(context.source)) {
           let fields = tokens.get(this);
           if (!fields) tokens.set(this, (fields = new Set()));
           fields.add(key);

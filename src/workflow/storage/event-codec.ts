@@ -1,4 +1,9 @@
-import { types } from "node:util";
+import { record, entity, exactInteger } from "./event-fields.js";
+import {
+  cancellationFields,
+  isCancellationType,
+  type CancellationEvent,
+} from "./cancellation-codec.js";
 import { parseJsonTokens, type IntegerTokens } from "../strict-json.js";
 import {
   canonicalJson,
@@ -6,11 +11,9 @@ import {
   ok,
   parseActorRef,
   parseActorSource,
-  parseEntityId,
   parseProjectId,
   parseUtcInstant,
   type DomainEvent,
-  type EntityIdKind,
   type ProjectId,
   type Result,
   type WorkflowEventEnvelope,
@@ -28,7 +31,9 @@ type StoreInitializedEvent = Omit<
 > & { readonly type: "store_set_initialized" };
 
 export type StoredWorkflowEvent =
-  Extract<DomainEvent, { type: "work_created" | "work_planning_started" }> | StoreInitializedEvent;
+  | Extract<DomainEvent, { type: "work_created" | "work_planning_started" }>
+  | StoreInitializedEvent
+  | CancellationEvent;
 
 export type EventCodecError =
   | "invalid_json"
@@ -39,6 +44,7 @@ export type EventCodecError =
   | "project_mismatch"
   | "invalid_commit_position"
   | "invalid_payload"
+  | "refusal_bytes_exceeded"
   | "invalid_json_value";
 
 const VERSION = 1;
@@ -69,29 +75,6 @@ const ACTOR_KEYS = ["kind", "id", "sid", "surface", "address", "provider", "exte
 const COMMIT_KEYS = ["id", "index", "count"];
 const SOURCE_KEYS = ["kind", "documentId", "causingTaskId"];
 
-/** Copy only own enumerable data fields before reading an arbitrary in-process input. */
-function record(value: unknown, allowed: readonly string[]): Record<string, unknown> | undefined {
-  if (typeof value !== "object" || value === null || types.isProxy(value)) return;
-  const prototype: unknown = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) return;
-  const data = Object.create(null) as Record<string, unknown>;
-  for (const key of Reflect.ownKeys(value)) {
-    if (typeof key !== "string" || !allowed.includes(key)) return;
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (!descriptor?.enumerable || !Object.hasOwn(descriptor, "value")) return;
-    const member: unknown = descriptor.value;
-    if (member === undefined) return;
-    data[key] = member;
-  }
-  return data;
-}
-
-function entity<K extends EntityIdKind>(kind: K, value: unknown) {
-  if (typeof value !== "string") return undefined;
-  const parsed = parseEntityId(kind, value);
-  return parsed.ok ? parsed.value : undefined;
-}
-
 function ordinarySource(
   value: unknown,
 ): Exclude<WorkSource, { kind: "definition_occurrence" }> | undefined {
@@ -109,29 +92,15 @@ function ordinarySource(
   }
 }
 
-function exactPositiveInteger(
-  owner: unknown,
-  key: string,
-  value: unknown,
-  tokens: IntegerTokens | undefined,
-): value is number {
-  return (
-    typeof value === "number" &&
-    Number.isSafeInteger(value) &&
-    value > 0 &&
-    (tokens === undefined ||
-      (typeof owner === "object" && owner !== null && tokens.get(owner)?.has(key) === true))
-  );
-}
-
-function validateEvent(
+export function validateEvent(
   input: unknown,
   expectedProjectId: ProjectId,
+  mode: "ordinary" | "with_cancellations",
   tokens?: IntegerTokens,
 ): Result<StoredWorkflowEvent, EventCodecError> {
   const envelope = record(input, ENVELOPE_KEYS);
   const version = envelope?.["schemaVersion"];
-  if (!envelope || !exactPositiveInteger(input, "schemaVersion", version, tokens)) {
+  if (!envelope || !exactInteger(input, "schemaVersion", version, tokens)) {
     return err("invalid_envelope");
   }
   if (version !== VERSION) return err("unsupported_version");
@@ -139,7 +108,8 @@ function validateEvent(
   if (
     type !== "work_created" &&
     type !== "work_planning_started" &&
-    type !== "store_set_initialized"
+    type !== "store_set_initialized" &&
+    (mode !== "with_cancellations" || !isCancellationType(type))
   ) {
     return err(typeof type === "string" ? "unsupported_event_type" : "invalid_envelope");
   }
@@ -186,8 +156,8 @@ function validateEvent(
   const count = position?.["count"];
   if (
     !commitId ||
-    !exactPositiveInteger(rawCommit, "index", index, tokens) ||
-    !exactPositiveInteger(rawCommit, "count", count, tokens) ||
+    !exactInteger(rawCommit, "index", index, tokens) ||
+    !exactInteger(rawCommit, "count", count, tokens) ||
     index > count
   ) {
     return err("invalid_commit_position");
@@ -205,6 +175,9 @@ function validateEvent(
     commit: { id: commitId, index, count },
   };
   const rawPayload = envelope["payload"];
+  if (isCancellationType(type)) {
+    return cancellationFields(type, common, envelope["workId"], rawPayload, tokens);
+  }
   if (type === "store_set_initialized") {
     if (envelope["workId"] !== undefined) return err("invalid_envelope");
     if (count !== 1) return err("invalid_commit_position");
@@ -231,7 +204,7 @@ function validateEvent(
     typeof payload["title"] !== "string" ||
     typeof payload["objective"] !== "string" ||
     !source ||
-    !exactPositiveInteger(rawPayload, "completionPolicyVersion", policyVersion, tokens) ||
+    !exactInteger(rawPayload, "completionPolicyVersion", policyVersion, tokens) ||
     policyVersion !== 1
   ) {
     return err("invalid_payload");
@@ -257,12 +230,13 @@ function validateEvent(
 export function decodeStoredEvent(
   text: string,
   expectedProjectId: ProjectId,
+  mode: "ordinary" | "with_cancellations" = "ordinary",
 ): Result<StoredWorkflowEvent, EventCodecError> {
   const parsed = parseJsonTokens(text);
   if (!parsed) return err("invalid_json");
   const { input, tokens, duplicates } = parsed;
   if (duplicates.all.size > 0) return err("duplicate_json_key");
-  const event = validateEvent(input, expectedProjectId, tokens);
+  const event = validateEvent(input, expectedProjectId, mode, tokens);
   if (event.ok && !canonicalJson(event.value).ok) return err("invalid_json_value");
   return event;
 }
@@ -276,7 +250,7 @@ export function encodeStoredEvent(
   { readonly event: StoredWorkflowEvent; readonly line: string; readonly byteLength: number },
   EventCodecError | BoundedEventJsonError
 > {
-  const event = validateEvent(input, expectedProjectId);
+  const event = validateEvent(input, expectedProjectId, "ordinary");
   if (!event.ok) return event;
   if (limits !== undefined) {
     const encoded = boundedEventJson(event.value, limits);

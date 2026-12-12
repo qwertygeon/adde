@@ -36,7 +36,7 @@ export function requireControlMigration(
   return { ...ledger, control: ledger.control };
 }
 
-/** An ordinary writer cannot reconcile a consumed nonce or publish a control response. */
+/** Control rows are checked with the queue cursor. Restore history is not yet writable. */
 export function workQueueVersion(
   db: DatabaseSync,
   scope: Scope,
@@ -49,15 +49,10 @@ export function workQueueVersion(
       db
         .prepare(
           `SELECT 1 FROM main.queue_meta
-        WHERE latest_restore_key_id IS NOT NULL OR control_sha256 IS NOT NULL LIMIT 1`,
+        WHERE latest_restore_key_id IS NOT NULL LIMIT 1`,
         )
         .get() ||
-      db
-        .prepare("SELECT 1 FROM main.control_keys WHERE restore_key_id IS NOT NULL LIMIT 1")
-        .get() ||
-      db.prepare("SELECT 1 FROM main.control_submissions LIMIT 1").get() ||
-      db.prepare("SELECT 1 FROM main.control_nonce_windows LIMIT 1").get() ||
-      db.prepare("SELECT 1 FROM main.control_nonces LIMIT 1").get()
+      db.prepare("SELECT 1 FROM main.control_keys WHERE restore_key_id IS NOT NULL LIMIT 1").get()
     )
       fail("startup_required");
     return CONTROL_QUEUE_VERSION;

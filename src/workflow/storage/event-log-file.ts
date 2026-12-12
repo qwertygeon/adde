@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { permitsControlAppend } from "./work-intent.js";
 import { errCode } from "../../shared/errors.js";
 import { isSafeSegment, projectPaths, vaultPaths } from "../../shared/paths.js";
 import {
@@ -82,6 +84,7 @@ export interface EventLogWriter {
   appendPrepared(
     bytes: Uint8Array,
     expectedBase: EventLogAnchor | null,
+    controlQueue?: DatabaseSync,
   ): Promise<Result<EventLogAnchor, EventLogFileError>>;
   /** Complete and flush only the exact prefix of the trusted, persisted first intent. */
   completeInitialization(bytes: Uint8Array): Promise<Result<EventLogAnchor, EventLogFileError>>;
@@ -89,6 +92,7 @@ export interface EventLogWriter {
   recoverOrdinaryCommit(
     bytes: Uint8Array,
     expectedBase: EventLogAnchor,
+    controlQueue?: DatabaseSync,
   ): Promise<Result<OrdinaryCommitRecovery, EventLogFileError>>;
 }
 
@@ -107,6 +111,7 @@ const FILE_IO: EventLogFileIo = {
 };
 
 interface AppendContext {
+  readonly queuePath: string;
   readonly options: EventLogWriterOptions;
   readonly directory: PhysicalDirectory;
   readonly path: string;
@@ -125,8 +130,9 @@ function positiveSize(value: number): boolean {
 function completeCommits(
   bytes: Buffer,
   project: ProjectId,
+  mode: "ordinary" | "with_cancellations",
 ): readonly VerifiedEventCommit[] | undefined {
-  const scan = scanEventLog(bytes, project);
+  const scan = scanEventLog(bytes, project, mode);
   if (scan.issue === null && scan.interruptedLine === null && scan.verifiedEnd === bytes.length) {
     return scan.commits;
   }
@@ -260,12 +266,15 @@ async function appendToDisk(
   bytes: Buffer,
   target: AppendTarget,
   inspectedIdentity: string | null | undefined,
+  controlQueue?: DatabaseSync,
 ): Promise<Result<OrdinaryCommitRecovery, EventLogFileError>> {
   const { options, path, io } = context;
   const completing = target.kind === "completeInitialization";
   const recovering = target.kind === "recoverOrdinary";
   const base = completing ? null : target.base;
-  const commits = completeCommits(bytes, options.projectId);
+  const mode = controlQueue === undefined ? "ordinary" : "with_cancellations";
+  if (controlQueue !== undefined && !base) return err("invalid_commit");
+  const commits = completeCommits(bytes, options.projectId, mode);
   const next = commits?.[0];
   if (commits?.length !== 1 || !next) return err("invalid_commit");
   const initializing = next.events.some((event) => event.type === "store_set_initialized");
@@ -312,10 +321,10 @@ async function appendToDisk(
     const combined = base === null ? bytes : Buffer.concat([prefix, bytes]);
     if (base !== null) {
       if (hash(prefix) !== base.sha256) return err("base_mismatch");
-      const previous = completeCommits(prefix, options.projectId);
+      const previous = completeCommits(prefix, options.projectId, mode);
       if (!previous || previous.at(-1)?.id !== base.lastCommitId) return err("base_mismatch");
       if (!matchesStoreSet(previous[0], options.storeSetId)) return err("store_set_mismatch");
-      const together = completeCommits(combined, options.projectId);
+      const together = completeCommits(combined, options.projectId, mode);
       if (together?.length !== previous.length + 1) return err("invalid_commit");
     }
 
@@ -327,6 +336,12 @@ async function appendToDisk(
     const remaining = bytes.subarray(discarded ? bytes.length : retainedTail);
 
     if (!sameSnapshot(before, await checkNamedLog(context, file))) return err("base_mismatch");
+    if (
+      controlQueue !== undefined &&
+      (!base ||
+        !permitsControlAppend(controlQueue, context.queuePath, options, base, prefix, bytes))
+    )
+      return err("invalid_commit");
     progress.phase = "writing";
     if (retainedTail < tail.length) {
       if (io.truncate) await io.truncate(file, end);
@@ -432,6 +447,7 @@ export async function withEventLogWriter<T>(
   const lease = await acquireStoreWriterLease(runtimeDirectory, join(runtime, "writer.lock"));
   if (!lease.ok) return lease;
   const context: AppendContext = {
+    queuePath: join(runtime, "queue.sqlite"),
     options,
     directory: eventDirectory,
     path: join(events, "events-0001.jsonl"),
@@ -462,6 +478,7 @@ export async function withEventLogWriter<T>(
   function prepareWrite(
     bytes: Uint8Array,
     target: AppendTarget,
+    controlQueue?: DatabaseSync,
   ): Promise<Result<OrdinaryCommitRecovery, EventLogFileError>> {
     return runOperation(() => {
       const recovering = target.kind !== "append";
@@ -482,15 +499,19 @@ export async function withEventLogWriter<T>(
         if (recovering) needsRecovery = true;
         return err("append_limit");
       }
-      return appendToDisk(context, Buffer.from(bytes), snapshot, inspectedIdentity).then(
-        (result) => {
-          if (!result.ok) {
-            needsRecovery =
-              recovering || result.error === "append_uncertain" || result.error === "sync_failed";
-          }
-          return result;
-        },
-      );
+      return appendToDisk(
+        context,
+        Buffer.from(bytes),
+        snapshot,
+        inspectedIdentity,
+        controlQueue,
+      ).then((result) => {
+        if (!result.ok) {
+          needsRecovery =
+            recovering || result.error === "append_uncertain" || result.error === "sync_failed";
+        }
+        return result;
+      });
     }, true);
   }
 
@@ -510,16 +531,16 @@ export async function withEventLogWriter<T>(
           return err("unsafe_path");
         }
       }),
-    async appendPrepared(bytes, base) {
-      const result = await prepareWrite(bytes, { kind: "append", base });
+    async appendPrepared(bytes, base, controlQueue) {
+      const result = await prepareWrite(bytes, { kind: "append", base }, controlQueue);
       return result.ok ? ok(result.value.anchor) : result;
     },
     async completeInitialization(bytes) {
       const result = await prepareWrite(bytes, { kind: "completeInitialization" });
       return result.ok ? ok(result.value.anchor) : result;
     },
-    recoverOrdinaryCommit(bytes, base) {
-      return prepareWrite(bytes, { kind: "recoverOrdinary", base });
+    recoverOrdinaryCommit(bytes, base, controlQueue) {
+      return prepareWrite(bytes, { kind: "recoverOrdinary", base }, controlQueue);
     },
   };
 

@@ -41,7 +41,8 @@ import {
 } from "./control-migration.js";
 import { workQueueVersion } from "./work-queue.js";
 import { requireCurrentStores } from "./store-migration.js";
-import { readHistory, type WorkHistory } from "./work-history.js";
+import { verifiedControlDigest } from "./control-receipts.js";
+import { readQueueHistory, type WorkHistory } from "./work-history.js";
 import {
   holdWorkIntent,
   pendingWork,
@@ -60,6 +61,7 @@ export type WorkStoreOptions = StoreInitializationOptions & {
 };
 
 export interface WorkSession {
+  readonly paths: InitializationPaths;
   readonly options: WorkStoreOptions;
   readonly queue: DatabaseSync;
   readonly base: WorkBoundary;
@@ -92,11 +94,11 @@ async function startStore(context: Context): Promise<void> {
     const version = workQueueVersion(db, options);
     if (version === 3) return false;
     if (version !== 2) return true;
-    const meta = one(db, "SELECT last_append_end AS end FROM queue_meta");
+    const meta = one(db, "SELECT last_append_end AS end FROM main.queue_meta");
     return (
       !meta ||
       meta["end"] === 0n ||
-      Boolean(db.prepare("SELECT 1 FROM schema_migrations WHERE status='planned'").get())
+      Boolean(db.prepare("SELECT 1 FROM main.schema_migrations WHERE status='planned'").get())
     );
   });
   const legacyProjection =
@@ -132,7 +134,7 @@ async function session<T>(
   const projection =
     mode === "startup" ? await inspectDatabase(paths, paths.projection) : context.projection;
   const migrating = mode === "upgrade" || mode === "confirm";
-  const checkFiles = migrating
+  const migrationFiles = migrating
     ? guardMigrationFiles(
         paths,
         await observeDatabase(paths, paths.queue),
@@ -142,7 +144,7 @@ async function session<T>(
   const controlQueue = migrating ? "migration" : "work";
   const control = await requireCurrentStores({
     controlQueue,
-    ...(checkFiles && { beforeClose: checkFiles }),
+    ...(migrationFiles && { beforeClose: migrationFiles }),
     sqlite,
     paths,
     queue,
@@ -151,6 +153,9 @@ async function session<T>(
     storeSetId: options.storeSetId,
     maxSegmentBytes: options.maxSegmentBytes,
   });
+  const checkFiles =
+    migrationFiles ??
+    (control ? guardMigrationFiles(paths, await observeDatabase(paths, paths.queue)) : undefined);
   const log = value(await writer.inspectFirstSegment());
   if (!log) fail("store_set_diverged");
   const readOnly =
@@ -168,7 +173,8 @@ async function session<T>(
         const base = readBoundary(db, options, controlQueue);
         const prefix = log.bytes.subarray(0, base.anchor.end);
         verifyAnchor(prefix, log.identity, base.anchor);
-        const history = readHistory(prefix, options.projectId, options.storeSetId);
+        const history = readQueueHistory(prefix, base);
+        if (base.queueFormat === 3) verifiedControlDigest(db, history);
         verifyBoundary(base, history);
         const pending = pendingWork(db, base, prefix, history, options.maxSegmentBytes);
         const tail = log.bytes.subarray(prefix.length);
@@ -206,6 +212,7 @@ async function session<T>(
         else configureInitializationDb(db, "queue");
       }
       return action({
+        paths,
         options,
         queue: db,
         base,
@@ -220,10 +227,11 @@ async function session<T>(
           let kind: Publication["kind"] = "ready";
           let anchor = base.anchor;
           if (intent) {
+            const controlQueue = base.queueFormat === 3 ? db : undefined;
             const result =
               mode === "startup"
-                ? await writer.recoverOrdinaryCommit(intent.bytes, base.anchor)
-                : await writer.appendPrepared(intent.bytes, base.anchor);
+                ? await writer.recoverOrdinaryCommit(intent.bytes, base.anchor, controlQueue)
+                : await writer.appendPrepared(intent.bytes, base.anchor, controlQueue);
             if (!result.ok) {
               const failure =
                 result.error === "sync_failed"
@@ -234,11 +242,23 @@ async function session<T>(
               if (!failure)
                 fail(result.error === "base_mismatch" ? "store_set_diverged" : result.error);
               try {
+                await checkFiles?.();
                 await checkQueue();
                 value(await writer.checkScope());
                 holdWorkIntent(db, intent, failure);
               } catch {
-                console.warn("workflow_work_log_hold_failed");
+                if (!intent.claim) {
+                  // Preserve the existing ordinary Work error contract on both queue versions.
+                  console.warn("workflow_work_log_hold_failed");
+                  fail(failure);
+                }
+                // A lost COMMIT response and an unrecorded hold are indistinguishable here.
+                // Stop admission. Explicit startup must consult the durable intent and reflush.
+                fail(
+                  failure === "log_unflushable"
+                    ? "log_flush_hold_unconfirmed"
+                    : "log_write_hold_unconfirmed",
+                );
               }
               fail(failure);
             }
@@ -251,6 +271,7 @@ async function session<T>(
           const bytes = applied ? Buffer.concat([prefix, intent.bytes]) : prefix;
           verifyAnchor(bytes, log.identity, anchor);
           const verify = async () => {
+            await checkFiles?.();
             await checkQueue();
             await verifyUnchangedLog(writer, { bytes, identity: log.identity });
             requireQueue(db, base, intent);

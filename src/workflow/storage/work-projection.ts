@@ -111,7 +111,11 @@ export function projectHistory(db: DatabaseSync, history: WorkHistory): void {
     for (const [index, event] of history.events.entries()) {
       if (index <= prior) continue;
       insertObservation(db, event, index);
-      if (event.type !== "store_set_initialized") {
+      if (
+        event.type !== "store_set_initialized" &&
+        event.type !== "control_request_accepted" &&
+        event.type !== "control_request_refused"
+      ) {
         const work = event.workId && history.works.get(event.workId);
         if (!work) fail("invalid_work_state");
         changed.add(work.aggregate.work);

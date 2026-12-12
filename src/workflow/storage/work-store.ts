@@ -11,7 +11,7 @@ import type { SqliteModule } from "../sqlite.js";
 import type { EventLogAnchor, EventLogFileIo } from "./event-log-file.js";
 import { prepareEventCommit } from "./event-log.js";
 import { fail, run, value, type StoreInitializationError } from "./store-files.js";
-import { readHistory, type WorkHistory } from "./work-history.js";
+import { readQueueHistory, type WorkHistory } from "./work-history.js";
 import {
   confirmReceipts,
   persistWorkIntent,
@@ -288,7 +288,7 @@ export function commitWork(
             bytes.length > store.options.maxSegmentBytes - prefix.length
           )
             fail("append_limit");
-          const next = readHistory(Buffer.concat([prefix, bytes]), base.projectId, base.storeSetId);
+          const next = readQueueHistory(Buffer.concat([prefix, bytes]), base);
           const receipt = input && makeReceipt(base.projectId, workId, id, input);
           const intent = prepareWorkIntent(base, history, next, bytes, receipt);
           await store.check();

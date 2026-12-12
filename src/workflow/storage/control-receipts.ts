@@ -1,0 +1,237 @@
+import { createHash } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { isControlKeyId, isControlNonce } from "../control/envelope.js";
+import { MAX_CONTROL_SKEW_MS, retainNonceThrough } from "../control/verify.js";
+import { parseUtcInstant, type UtcInstant, type WorkId } from "../domain/index.js";
+import type { CancellationAccepted, ReplayRefused } from "./cancellation-codec.js";
+import { entity, record } from "./event-fields.js";
+import { fail } from "./store-files.js";
+import { one } from "./store-schema.js";
+import type { WorkHistory } from "./work-history.js";
+
+type ClaimEvent = CancellationAccepted | ReplayRefused;
+
+/** Transient evidence in the queue intent. Neither the request bytes nor the key are retained. */
+export interface ClaimMutation {
+  readonly submissionId: string;
+  readonly target: WorkId;
+  readonly nonce: string;
+  readonly requestedAt: UtcInstant;
+  readonly skewMs: number;
+}
+export interface PendingClaim {
+  readonly event: ClaimEvent;
+  readonly input: ClaimMutation;
+  readonly retainThroughMs: number;
+}
+
+export function validSubmissionId(id: unknown): id is string {
+  return typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id);
+}
+
+function instant(value: unknown) {
+  if (typeof value !== "string") fail("store_set_diverged");
+  const time = parseUtcInstant(value);
+  if (!time.ok || time.value !== value) fail("store_set_diverged");
+  return time.value;
+}
+
+/** Reparse the durable mutation and require the same time window even if settings changed. */
+export function pendingClaim(event: ClaimEvent, raw: unknown): PendingClaim {
+  const data = record(raw, ["submissionId", "target", "nonce", "requestedAt", "skewMs"]);
+  const submissionId = data?.["submissionId"];
+  const target = entity("work", data?.["target"]);
+  const nonce = data?.["nonce"];
+  const requestedAt = instant(data?.["requestedAt"]);
+  const skewMs = data?.["skewMs"];
+  const at = Date.parse(requestedAt),
+    now = Date.parse(event.occurredAt);
+  if (
+    !validSubmissionId(submissionId) ||
+    !target ||
+    !isControlNonce(nonce) ||
+    (event.type === "control_request_accepted" && event.payload.target !== target) ||
+    typeof skewMs !== "number" ||
+    !Number.isSafeInteger(skewMs) ||
+    skewMs < 0 ||
+    skewMs > MAX_CONTROL_SKEW_MS ||
+    Math.abs(at - now) > skewMs
+  )
+    fail("store_set_diverged");
+  return {
+    event,
+    input: { submissionId, target, nonce, requestedAt, skewMs },
+    retainThroughMs: retainNonceThrough(now, at, skewMs),
+  };
+}
+
+export function requireUnusedSubmission(db: DatabaseSync, submissionId: string) {
+  if (
+    !validSubmissionId(submissionId) ||
+    db.prepare("SELECT 1 FROM main.control_submissions WHERE submission_id=?").get(submissionId)
+  )
+    fail("invalid_submission");
+}
+
+export function requireClaimSlot(db: DatabaseSync, claim: PendingClaim) {
+  const { event, input } = claim;
+  const { keyId } = event.payload;
+  requireUnusedSubmission(db, input.submissionId);
+  if (!db.prepare("SELECT 1 FROM main.control_keys WHERE key_id=?").get(keyId))
+    fail("store_set_diverged");
+  const used = !!db
+    .prepare("SELECT 1 FROM main.control_nonces WHERE key_id=? AND nonce=?")
+    .get(keyId, input.nonce);
+  if (used !== (event.type === "control_request_refused")) fail("store_set_diverged");
+}
+
+// Key and nonce rows are not reconstructible from JSONL. Check both directions of each link.
+// Bound text from the unconstrained nonce table before copying it out of SQLite.
+const EVIDENCE = `SELECT s.submission_id, s.event_id, s.kind, s.delivery,
+    w.kind AS owner, w.retain_through_ms,
+    CASE WHEN octet_length(k.key_id) BETWEEN 1 AND 64 THEN k.key_id END AS key_id,
+    CASE WHEN octet_length(n.nonce) BETWEEN 16 AND 128 THEN n.nonce END AS nonce,
+    CASE WHEN octet_length(n.request_id) BETWEEN 5 AND 68 THEN n.request_id END AS request_id,
+    CASE WHEN octet_length(n.consumed_at)=24 THEN n.consumed_at END AS consumed_at
+  FROM main.control_submissions s
+  LEFT JOIN main.control_nonce_windows w ON w.acceptance_id=s.event_id
+  LEFT JOIN main.control_nonces n ON n.key_id=w.key_id AND n.nonce=w.nonce
+  LEFT JOIN main.control_keys k ON k.key_id=n.key_id
+  ORDER BY s.submission_id`;
+
+export function controlDigest(db: DatabaseSync, history?: WorkHistory): string | null {
+  if (!db.isTransaction) fail("invalid_work_state");
+  const hash = createHash("sha256");
+  const records = history?.cancellations;
+  if (history && history.cancellations.refused.size) {
+    // This storage version can refuse a replay only after accepting a request under the same key.
+    const usedKeys = new Set<string>();
+    for (const event of history.events) {
+      if (event.type === "control_request_accepted") usedKeys.add(event.payload.keyId);
+      if (event.type === "control_request_refused" && !usedKeys.has(event.payload.keyId))
+        fail("store_set_diverged");
+    }
+  }
+  let originals = 0,
+    replays = 0;
+  for (const row of db.prepare(EVIDENCE).iterate()) {
+    const id = entity("event", row["event_id"]);
+    if (!id || !validSubmissionId(row["submission_id"]) || row["delivery"] !== "waiting")
+      fail("store_set_diverged");
+    if (row["kind"] === "original") {
+      originals++;
+      const key = row["key_id"],
+        nonce = row["nonce"],
+        requestId = entity("controlRequest", row["request_id"]);
+      const time = instant(row["consumed_at"]);
+      const through = row["retain_through_ms"];
+      if (
+        row["owner"] !== "original" ||
+        !isControlKeyId(key) ||
+        !isControlNonce(nonce) ||
+        !requestId ||
+        typeof through !== "number" ||
+        !Number.isSafeInteger(through) ||
+        through < Date.parse(time) ||
+        through > Date.parse(time) + 2 * MAX_CONTROL_SKEW_MS
+      )
+        fail("store_set_diverged");
+      if (records) {
+        const event = records.accepted.get(id)?.event;
+        if (
+          !event ||
+          event.payload.requestId !== requestId ||
+          event.payload.keyId !== key ||
+          event.occurredAt !== time
+        )
+          fail("store_set_diverged");
+      }
+    } else if (row["kind"] === "replay") {
+      replays++;
+      if (row["owner"] !== null || (records && !records.refused.has(id)))
+        fail("store_set_diverged");
+    } else fail("store_set_diverged");
+    // Fixed column order. All accepted text is bounded ASCII, and the retention value is a safe integer.
+    hash.update(JSON.stringify(Object.values(row))).update("\n");
+  }
+  const counts = one(
+    db,
+    `SELECT (SELECT count(*) FROM main.control_nonce_windows) AS windows,
+    (SELECT count(*) FROM main.control_nonces) AS nonces`,
+  );
+  if (
+    counts?.["windows"] !== BigInt(originals) ||
+    counts["nonces"] !== BigInt(originals) ||
+    (records && (records.accepted.size !== originals || records.refused.size !== replays)) ||
+    (replays > 0 && originals === 0)
+  )
+    fail("store_set_diverged");
+  return originals === 0 ? null : hash.digest("hex");
+}
+
+// The queue cursor remains at the prior commit while the log is being flushed.
+// Bind the claim and its prepared-log hash outside the replaceable intent row.
+function pendingDigest(db: DatabaseSync, confirmed: string | null): string | null {
+  const row = one(
+    db,
+    `SELECT
+    CASE WHEN octet_length(mutations_json) <= 524288 THEN mutations_json END AS changes,
+    CASE WHEN octet_length(preconditions_json) <= 524288 THEN preconditions_json END AS checks, log_failure
+    FROM main.commit_intents WHERE substr(mutations_json,1,9)='{"claim":'`,
+  );
+  if (!row) return confirmed;
+  const changes = row["changes"],
+    checks = row["checks"];
+  if (typeof changes !== "string" || typeof checks !== "string") fail("store_set_diverged");
+  return createHash("sha256")
+    .update(JSON.stringify(["pending-claim-v1", confirmed, changes, checks, row["log_failure"]]))
+    .digest("hex");
+}
+
+export function writeControlDigest(db: DatabaseSync, digest: string | null) {
+  if (
+    !db.isTransaction ||
+    db.prepare("UPDATE main.queue_meta SET control_sha256=? WHERE singleton=1").run(digest)
+      .changes !== 1
+  )
+    fail("store_set_diverged");
+}
+
+export function bindPendingClaim(db: DatabaseSync, confirmed: string | null) {
+  const digest = pendingDigest(db, confirmed);
+  if (!digest || digest === confirmed) fail("store_set_diverged");
+  writeControlDigest(db, digest);
+}
+
+export function verifiedControlDigest(db: DatabaseSync, history?: WorkHistory) {
+  const digest = controlDigest(db, history);
+  if (
+    one(db, "SELECT control_sha256 FROM main.queue_meta WHERE singleton=1")?.["control_sha256"] !==
+    pendingDigest(db, digest)
+  )
+    fail("store_set_diverged");
+  return digest;
+}
+
+export function insertClaim(db: DatabaseSync, claim: PendingClaim, history: WorkHistory) {
+  const { event, input, retainThroughMs } = claim;
+  const original = event.type === "control_request_accepted";
+  db.prepare(
+    `INSERT INTO main.control_submissions(submission_id,event_id,kind,delivery)
+      VALUES(?,?,?,'waiting')`,
+  ).run(input.submissionId, event.id, original ? "original" : "replay");
+  if (original) {
+    const { keyId, requestId } = event.payload;
+    db.prepare(
+      `INSERT INTO main.control_nonces(key_id,nonce,request_id,consumed_at)
+        VALUES(?,?,?,?)`,
+    ).run(keyId, input.nonce, requestId, event.occurredAt);
+    db.prepare(
+      `INSERT INTO main.control_nonce_windows(key_id,nonce,acceptance_id,kind,retain_through_ms)
+        VALUES(?,?,?,'original',?)`,
+    ).run(keyId, input.nonce, event.id, retainThroughMs);
+  }
+  const digest = controlDigest(db, history);
+  if (!digest) fail("store_set_diverged");
+  writeControlDigest(db, digest);
+}

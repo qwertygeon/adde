@@ -5,6 +5,7 @@ import {
   type WorkAggregate,
   type WorkId,
 } from "../domain/index.js";
+import { cancellationFold, type CancellationRecords } from "./cancellation-fold.js";
 import type { StoredWorkflowEvent } from "./event-codec.js";
 import { scanEventLog, type VerifiedEventCommit } from "./event-log.js";
 import { fail } from "./store-files.js";
@@ -20,13 +21,11 @@ export interface WorkHistory {
   readonly events: readonly StoredWorkflowEvent[];
   readonly commits: readonly VerifiedEventCommit[];
   readonly works: ReadonlyMap<WorkId, StoredWork>;
+  readonly cancellations: CancellationRecords;
 }
 
 /** Validate the limited transition set before passing a complete commit to the trusted fold. */
-export function applyOrdinaryCommit(
-  works: Map<WorkId, StoredWork>,
-  commit: VerifiedEventCommit,
-): void {
+function applyOrdinaryCommit(works: Map<WorkId, StoredWork>, commit: VerifiedEventCommit): void {
   const first = commit.events[0];
   if (!first || first.type === "store_set_initialized" || !first.workId) fail("invalid_work_state");
   const current = works.get(first.workId);
@@ -52,7 +51,7 @@ export function applyOrdinaryCommit(
   works.set(first.workId, { aggregate, creationId: current?.creationId ?? commit.id });
 }
 
-export function validatedCommits(
+function validatedCommits(
   bytes: Uint8Array,
   projectId: ProjectId,
   storeSetId: string,
@@ -73,34 +72,71 @@ export function validatedCommits(
   return scan.commits;
 }
 
+// A control observation does not advance a Work. Rebuild lagging projections with the same fold.
+function fold(commits: readonly VerifiedEventCommit[], position: number, claimsOnly: boolean) {
+  const works = new Map<WorkId, StoredWork>();
+  const cancellations = cancellationFold();
+  let end = 0;
+  for (const commit of commits.slice(1)) {
+    if (end === position) break;
+    end += commit.events.length;
+    const event = commit.events[0];
+    if (end > position || !event || event.type === "store_set_initialized")
+      fail("store_set_diverged");
+    if (event.type === "work_created" || event.type === "work_planning_started") {
+      applyOrdinaryCommit(works, commit);
+      continue;
+    }
+    if (
+      commit.events.length !== 1 ||
+      (claimsOnly &&
+        event.type !== "control_request_accepted" &&
+        event.type !== "control_request_refused")
+    )
+      fail("unsupported_event_type");
+    cancellations.apply(works, event);
+  }
+  if (end !== position) fail("store_set_diverged");
+  return { works, cancellations: cancellations.records };
+}
+
 export function readHistory(
   bytes: Uint8Array,
   projectId: ProjectId,
   storeSetId: string,
+  mode: "ordinary" | "claims" | "with_cancellations" = "ordinary",
 ): WorkHistory {
-  const commits = validatedCommits(bytes, projectId, storeSetId, "ordinary");
-  const works = new Map<WorkId, StoredWork>();
-  for (const commit of commits.slice(1)) applyOrdinaryCommit(works, commit);
+  const commits = validatedCommits(
+    bytes,
+    projectId,
+    storeSetId,
+    mode === "ordinary" ? "ordinary" : "with_cancellations",
+  );
+  const events = commits.flatMap((c) => c.events);
   return {
     projectId,
     storeSetId,
-    events: commits.flatMap((c) => c.events),
+    events,
     commits,
-    works,
+    ...fold(commits, events.length - 1, mode === "claims"),
   };
+}
+
+export function readQueueHistory(
+  bytes: Uint8Array,
+  base: { readonly projectId: ProjectId; readonly storeSetId: string; readonly queueFormat?: 3 },
+) {
+  return readHistory(
+    bytes,
+    base.projectId,
+    base.storeSetId,
+    base.queueFormat === 3 ? "claims" : "ordinary",
+  );
 }
 
 /** A projection cursor must be the last event of a complete commit, including during repair. */
 export function worksAt(history: WorkHistory, position: number): ReadonlyMap<WorkId, StoredWork> {
-  if (position === history.events.length - 1) return history.works;
-  const works = new Map<WorkId, StoredWork>();
-  let end = 0;
-  for (const commit of history.commits.slice(1)) {
-    if (end === position) break;
-    end += commit.events.length;
-    if (end > position) fail("store_set_diverged");
-    applyOrdinaryCommit(works, commit);
-  }
-  if (end !== position) fail("store_set_diverged");
-  return works;
+  return position === history.events.length - 1
+    ? history.works
+    : fold(history.commits, position, false).works;
 }

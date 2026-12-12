@@ -32,6 +32,10 @@ export function isControlKeyId(value: unknown): value is string {
   return typeof value === "string" && opaque.test(value);
 }
 
+export function isControlNonce(value: unknown): value is string {
+  return typeof value === "string" && nonce.test(value);
+}
+
 function object(value: unknown): value is Fields {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -134,7 +138,7 @@ export function decodeControlEnvelope(
   const operation = CONTROL_OPERATIONS.find((item) => item.v === input.v && item.op === input.op);
   if (!operation) return fail("unregistered_operation");
   if (!validTarget(operation, input.target)) return fail("invalid_target");
-  if (typeof input.nonce !== "string" || !nonce.test(input.nonce)) return fail("invalid_nonce");
+  if (!isControlNonce(input.nonce)) return fail("invalid_nonce");
   if (typeof input.requestedAt !== "string") return fail("invalid_time");
   if (input.auth === undefined) return fail("missing_auth");
   if (

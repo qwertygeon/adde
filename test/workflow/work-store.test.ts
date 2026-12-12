@@ -571,7 +571,7 @@ describe("work intent restart and failure boundaries", () => {
       this: DatabaseSync,
       sql,
     ) {
-      if (!injected && sql.includes("DELETE FROM commit_intents")) {
+      if (!injected && sql.includes("DELETE FROM main.commit_intents")) {
         injected = true;
         throw new Error("injected after receipt insertion");
       }

@@ -7,6 +7,7 @@ import {
   prepareControlRequest,
   type ControlCheck,
   type ControlReader,
+  type VerifiedReplay,
   type RestoreBoundary,
   type StoredCapability,
   type Verification,
@@ -223,6 +224,34 @@ function readerFor(
       );
     },
   };
+}
+
+/** New verification on the same queue transaction as the claim. Only an unrestored set is supported. */
+export function verifyInClaim(
+  db: DatabaseSync,
+  paths: InitializationPaths,
+  bytes: Uint8Array,
+  input: Omit<Verification, "mode" | "restore"> & { readonly storeSetId: string },
+  onReplay: (request: VerifiedReplay) => void,
+): ControlCheck {
+  if (
+    !db.isTransaction ||
+    db.location("main") !== paths.queue ||
+    realpathSync.native(paths.queue) !== paths.queue
+  )
+    throw new QueueMismatch();
+  const prepared = prepareControlRequest(bytes, { ...input, mode: "ordinary" });
+  if (prepared.kind !== "prepared") return prepared;
+  requireControlSchema(db);
+  const { projectId } = prepared;
+  const restore = readBoundary(db, paths.directory, projectId, input.storeSetId);
+  if (restore !== null) throw new QueueMismatch();
+  const secret = Buffer.alloc(KEY_BYTES);
+  try {
+    return prepared.verify(null, readerFor(db, paths.directory, projectId, null, secret), onReplay);
+  } finally {
+    secret.fill(0);
+  }
 }
 
 // Observable path changes are grounds for a hold. The runtime must still

@@ -8,11 +8,20 @@ import {
   type WorkId,
 } from "../domain/index.js";
 import type { EventLogAnchor } from "./event-log-file.js";
-import { fail } from "./store-files.js";
+import { activeQueueMatches, fail } from "./store-files.js";
 import type { InitializationLogFailure } from "./store-init-sqlite.js";
 import { one, verifyWriteSettings, withinTransaction } from "./store-schema.js";
 import { queueSnapshot, workQueueVersion } from "./work-queue.js";
-import { readHistory, type WorkHistory } from "./work-history.js";
+import { readQueueHistory, type WorkHistory } from "./work-history.js";
+import {
+  bindPendingClaim,
+  writeControlDigest,
+  insertClaim,
+  pendingClaim,
+  requireClaimSlot,
+  verifiedControlDigest,
+  type PendingClaim,
+} from "./control-receipts.js";
 import {
   insertReceipt,
   receiptDocumentId,
@@ -31,6 +40,7 @@ interface StoreIdentity {
 export interface WorkBoundary extends StoreIdentity {
   // Omitted on version 2 so that existing intents keep their exact serialized preconditions.
   readonly queueFormat?: 3;
+  readonly controlSha256?: string;
   readonly anchor: EventLogAnchor;
   readonly receiptSha256: string | null;
   readonly position: number;
@@ -52,6 +62,7 @@ export interface WorkIntent {
   readonly preconditions: string;
   readonly mutations: string;
   readonly receipt: SubmissionReceipt | null;
+  readonly claim?: PendingClaim;
 }
 
 function hash(data: Uint8Array | string): string {
@@ -83,7 +94,7 @@ function readSnapshotBoundary(
     version === 2 &&
     db
       .prepare(
-        `SELECT 1 FROM schema_migrations WHERE status <> 'applied' OR project_id <> ?
+        `SELECT 1 FROM main.schema_migrations WHERE status <> 'applied' OR project_id <> ?
     OR (store_set_id IS NOT NULL AND store_set_id <> ?) LIMIT 1`,
       )
       .get(requested.projectId, requested.storeSetId)
@@ -94,7 +105,7 @@ function readSnapshotBoundary(
     db,
     `SELECT project_id, store_set_id, last_applied_event_id AS event,
     last_applied_commit_id AS id, last_applied_event_position AS position, last_append_end AS end,
-    last_append_sha256 AS sha, last_append_identity AS identity, receipt_sha256 FROM queue_meta WHERE singleton = 1
+    last_append_sha256 AS sha, last_append_identity AS identity, receipt_sha256 FROM main.queue_meta WHERE singleton = 1
     AND disabled_at IS NULL AND disabled_reason IS NULL AND restore_detected_at IS NULL`,
   );
   if (
@@ -125,6 +136,7 @@ function readSnapshotBoundary(
     !identity
   )
     fail("store_set_diverged");
+  const controlSha256 = version === 3 ? verifiedControlDigest(db) : null;
   const receiptSha256 = receiptDigest(db);
   if (receiptSha256 !== row["receipt_sha256"]) fail("store_set_diverged");
   const commitId = parseEntityId("commit", id);
@@ -133,6 +145,7 @@ function readSnapshotBoundary(
     projectId: requested.projectId,
     storeSetId: requested.storeSetId,
     ...(version === 3 && { queueFormat: version }),
+    ...(controlSha256 !== null && { controlSha256 }),
     eventId: event,
     receiptSha256,
     position: Number(position),
@@ -158,6 +171,47 @@ export function versionOf(history: WorkHistory, id: WorkId): WorkVersion | null 
     : null;
 }
 
+/** A claim changes queue evidence and the confirmed cursor but no Work revision. */
+export function prepareClaimIntent(
+  base: WorkBoundary,
+  history: WorkHistory,
+  bytes: Uint8Array,
+  mutation: unknown,
+): WorkIntent {
+  const change = history.commits.at(-1);
+  const event = change?.events[0];
+  if (
+    base.queueFormat !== 3 ||
+    !change ||
+    change.start !== base.anchor.end ||
+    change.end - change.start !== bytes.length ||
+    change.events.length !== 1 ||
+    !event ||
+    (event.type !== "control_request_accepted" && event.type !== "control_request_refused")
+  )
+    fail("invalid_work_state");
+  const claim = pendingClaim(event, mutation);
+  if (!history.works.has(claim.input.target)) fail("invalid_work_state");
+  const mutations = json({ claim: claim.input });
+  const preconditions = json({
+    base,
+    preparedSha256: hash(bytes),
+    mutationSha256: hash(mutations),
+  });
+  return {
+    base,
+    commitId: change.id,
+    eventId: event.id,
+    createdAt: event.occurredAt,
+    bytes,
+    events: json(change.events),
+    mutations,
+    preconditions,
+    receipt: null,
+    claim,
+  };
+}
+
 export function prepareWorkIntent(
   base: WorkBoundary,
   before: WorkHistory,
@@ -172,7 +226,7 @@ export function prepareWorkIntent(
     change.start !== base.anchor.end ||
     change.end - change.start !== bytes.length ||
     !event ||
-    event.type === "store_set_initialized" ||
+    (event.type !== "work_created" && event.type !== "work_planning_started") ||
     !event.workId
   )
     fail("invalid_work_state");
@@ -226,13 +280,13 @@ export function requireQueue(
 ): void {
   if (json(readBoundary(db, base)) !== json(base)) fail("store_set_diverged");
   if (!intent) {
-    if (db.prepare("SELECT 1 FROM commit_intents LIMIT 1").get()) fail("pending_commit");
+    if (db.prepare("SELECT 1 FROM main.commit_intents LIMIT 1").get()) fail("pending_commit");
     return;
   }
   if (
     !db
       .prepare(
-        `SELECT 1 FROM commit_intents WHERE singleton=1 AND commit_id=?
+        `SELECT 1 FROM main.commit_intents WHERE singleton=1 AND commit_id=?
     AND event_id=? AND created_at=? AND prepared_log=? AND events_json=? AND preconditions_json=?
     AND mutations_json=? AND log_failure IS NULL`,
       )
@@ -248,6 +302,7 @@ export function requireQueue(
   ) {
     fail("store_set_diverged");
   }
+  if (intent.claim) requireClaimSlot(db, intent.claim);
   if (
     intent.receipt &&
     matchSubmission(db, base.projectId, submissionOf(intent.receipt)).kind !== "new"
@@ -269,7 +324,7 @@ export function pendingWork(
     `SELECT log_failure,
     CASE WHEN length(prepared_log) <= ? THEN prepared_log END AS bytes,
     CASE WHEN length(CAST(mutations_json AS BLOB)) <= 524288 THEN mutations_json END AS mutation
-    FROM commit_intents LIMIT 2`,
+    FROM main.commit_intents LIMIT 2`,
     maxSegmentBytes - prefix.length,
   );
   if (!row) return null;
@@ -279,12 +334,48 @@ export function pendingWork(
   const mutation = row["mutation"];
   if (!(bytes instanceof Uint8Array) || typeof mutation !== "string") fail("invalid_work_state");
   const raw: unknown = JSON.parse(mutation);
-  if (!raw || typeof raw !== "object" || !("receipt" in raw)) fail("invalid_work_state");
-  const receipt = raw.receipt === null ? null : parseReceipt(raw.receipt);
-  const history = readHistory(Buffer.concat([prefix, bytes]), base.projectId, base.storeSetId);
-  const intent = prepareWorkIntent(base, before, history, bytes, receipt);
+  if (!raw || typeof raw !== "object") fail("invalid_work_state");
+  const history = readQueueHistory(Buffer.concat([prefix, bytes]), base);
+  const intent =
+    "claim" in raw
+      ? prepareClaimIntent(base, history, bytes, raw.claim)
+      : "receipt" in raw
+        ? prepareWorkIntent(
+            base,
+            before,
+            history,
+            bytes,
+            raw.receipt === null ? null : parseReceipt(raw.receipt),
+          )
+        : fail("invalid_work_state");
   requireQueue(db, base, intent);
   return { intent, history };
+}
+
+/** Verify a committed intent against the exact queue and prefix before allowing the extended log codec. */
+export function permitsControlAppend(
+  db: DatabaseSync,
+  path: string,
+  scope: StoreIdentity & { readonly maxSegmentBytes: number },
+  anchor: EventLogAnchor,
+  prefix: Buffer,
+  bytes: Buffer,
+): boolean {
+  try {
+    if (db.isTransaction || !activeQueueMatches(db, path)) return false;
+    const valid = queueSnapshot(db, () => {
+      const base = readBoundary(db, scope);
+      if (base.queueFormat !== 3 || json(base.anchor) !== json(anchor)) return false;
+      const before = readQueueHistory(prefix, base);
+      verifyBoundary(base, before);
+      verifiedControlDigest(db, before);
+      const pending = pendingWork(db, base, prefix, before, scope.maxSegmentBytes);
+      return pending !== null && bytes.equals(pending.intent.bytes);
+    });
+    return valid && activeQueueMatches(db, path);
+  } catch {
+    return false;
+  }
 }
 
 export function queueWrite<T>(
@@ -303,28 +394,33 @@ export function queueWrite<T>(
 export function confirmReceipts(db: DatabaseSync): void {
   if (!db.isTransaction) fail("invalid_work_state");
   const result = db
-    .prepare("UPDATE queue_meta SET receipt_sha256=? WHERE singleton=1")
+    .prepare("UPDATE main.queue_meta SET receipt_sha256=? WHERE singleton=1")
     .run(receiptDigest(db));
   if (result.changes !== 1) fail("store_set_diverged");
 }
 
 export function persistWorkIntent(db: DatabaseSync, intent: WorkIntent): void {
-  queueWrite(db, intent.base, null, () => {
-    db.prepare(
-      `INSERT INTO commit_intents (
+  queueWrite(db, intent.base, null, () => insertIntent(db, intent));
+}
+
+/** Called inside the same queueWrite callback as the signature and nonce checks. */
+export function insertIntent(db: DatabaseSync, intent: WorkIntent): void {
+  if (!db.isTransaction) fail("invalid_work_state");
+  db.prepare(
+    `INSERT INTO main.commit_intents (
       singleton, commit_id, event_id, created_at, events_json, preconditions_json, mutations_json, prepared_log
     ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      intent.commitId,
-      intent.eventId,
-      intent.createdAt,
-      intent.events,
-      intent.preconditions,
-      intent.mutations,
-      intent.bytes,
-    );
-    requireQueue(db, intent.base, intent);
-  });
+  ).run(
+    intent.commitId,
+    intent.eventId,
+    intent.createdAt,
+    intent.events,
+    intent.preconditions,
+    intent.mutations,
+    intent.bytes,
+  );
+  if (intent.claim) bindPendingClaim(db, intent.base.controlSha256 ?? null);
+  requireQueue(db, intent.base, intent);
 }
 
 export function holdWorkIntent(
@@ -335,10 +431,11 @@ export function holdWorkIntent(
   queueWrite(db, intent.base, intent, () => {
     const result = db
       .prepare(
-        "UPDATE commit_intents SET log_failure = ? WHERE commit_id = ? AND log_failure IS NULL",
+        "UPDATE main.commit_intents SET log_failure = ? WHERE commit_id = ? AND log_failure IS NULL",
       )
       .run(failure, intent.commitId);
     if (result.changes !== 1) fail("store_set_diverged");
+    if (intent.claim) bindPendingClaim(db, intent.base.controlSha256 ?? null);
   });
 }
 
@@ -359,13 +456,14 @@ export function resolveWorkIntent(
         anchor.identity !== intent.base.anchor.identity
       )
         fail("store_set_diverged");
+      if (intent.claim) insertClaim(db, intent.claim, history);
       if (intent.receipt) {
         insertReceipt(db, intent.receipt);
         confirmReceipts(db);
       }
       const updated = db
         .prepare(
-          `UPDATE queue_meta SET last_applied_event_id=?, last_applied_commit_id=?,
+          `UPDATE main.queue_meta SET last_applied_event_id=?, last_applied_commit_id=?,
         last_applied_event_position=?, last_append_end=?, last_append_sha256=?, last_append_identity=?
         WHERE singleton=1 AND last_append_end=?`,
         )
@@ -379,9 +477,12 @@ export function resolveWorkIntent(
           intent.base.anchor.end,
         );
       if (updated.changes !== 1) fail("store_set_diverged");
+    } else if (intent.claim) {
+      writeControlDigest(db, intent.base.controlSha256 ?? null);
     }
     if (
-      db.prepare("DELETE FROM commit_intents WHERE commit_id=?").run(intent.commitId).changes !== 1
+      db.prepare("DELETE FROM main.commit_intents WHERE commit_id=?").run(intent.commitId)
+        .changes !== 1
     ) {
       fail("store_set_diverged");
     }

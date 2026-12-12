@@ -20,6 +20,11 @@ import type { ControlOperation } from "./operations.js";
 export const CONTROL_SKEW_MS = 30_000;
 export const MAX_CONTROL_SKEW_MS = 300_000;
 
+/** Inclusive last replay instant, also used when recovering a persisted acceptance. */
+export function retainNonceThrough(nowMs: number, requestedMs: number, skewMs: number): number {
+  return Math.max(nowMs + skewMs, requestedMs + MAX_CONTROL_SKEW_MS);
+}
+
 export type StoredCapability =
   | { readonly status: "unknown" | "revoked" | "unavailable" | "prior" }
   | {
@@ -177,11 +182,19 @@ function checkMac(
   return timingSafeEqual(expected, Buffer.from(mac, "hex")) ? undefined : "bad_mac";
 }
 
+/** Only the transactional writer may retain the checked fields for a replay intent. */
+export type VerifiedReplay = CheckedFields & { readonly op: ControlOperation["op"] };
+type ObserveReplay = (request: VerifiedReplay) => void;
+
 interface PreparedControlRequest {
   readonly kind: "prepared";
   readonly projectId: ProjectId;
   readonly identity: ControlIdentity;
-  verify(boundary: RestoreBoundary | null, reader: ControlReader): ControlCheck;
+  verify(
+    boundary: RestoreBoundary | null,
+    reader: ControlReader,
+    onReplay?: ObserveReplay,
+  ): ControlCheck;
 }
 
 type RequestContext = Omit<Verification, "restore">;
@@ -230,7 +243,11 @@ function inspectRequest(
     if (!requested.ok) return fail("invalid_time");
     const requestedAt = requested.value;
     const at = Date.parse(requestedAt);
-    function verify(restore: RestoreBoundary | null, reader: ControlReader): ControlCheck {
+    function verify(
+      restore: RestoreBoundary | null,
+      reader: ControlReader,
+      onReplay?: ObserveReplay,
+    ): ControlCheck {
       if (restore && at < Date.parse(restore.detectedAt)) return fail("predates_restore");
       const error = checkMac(reader, projectId, keyId, restore, encoded, mac);
       if (error) return fail(error);
@@ -244,14 +261,18 @@ function inspectRequest(
           return fail("prior_keys_active");
       }
       const used = reader.nonceUsed(projectId, keyId, fields.nonce);
-      if (used !== false) return fail(used === true ? "nonce_reused" : "unavailable");
       const checked = {
         ...fields,
         requestedAt,
         keyId,
         // Cover both a full window from consumption and the latest possible replay.
-        retainNonceThroughMs: Math.max(nowMs + skewMs, at + MAX_CONTROL_SKEW_MS),
+        retainNonceThroughMs: retainNonceThrough(nowMs, at, skewMs),
       };
+      if (used !== false) {
+        if (used !== true) return fail("unavailable");
+        if (!held) onReplay?.(Object.freeze({ ...checked, op: operation.op }));
+        return fail("nonce_reused");
+      }
       if (held) {
         if (operation.op !== "workflow.enable") return fail("invalid_context");
         return Object.freeze({
@@ -275,9 +296,9 @@ function inspectRequest(
       kind: "prepared",
       projectId,
       identity: Object.freeze(identity),
-      verify(boundary: RestoreBoundary | null, reader: ControlReader) {
+      verify(boundary: RestoreBoundary | null, reader: ControlReader, onReplay?: ObserveReplay) {
         const restore = restoreFor(projectId, boundary);
-        return restore === undefined ? fail("invalid_context") : verify(restore, reader);
+        return restore === undefined ? fail("invalid_context") : verify(restore, reader, onReplay);
       },
     });
   } catch {

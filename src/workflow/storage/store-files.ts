@@ -1,5 +1,5 @@
 import { constants as bufferConstants } from "node:buffer";
-import { constants } from "node:fs";
+import { constants, lstatSync, realpathSync } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -39,6 +39,9 @@ export type StoreInitializationError =
   | "stale_work_base"
   | "store_not_initialized"
   | "pending_commit"
+  | "control_queue_required"
+  | "log_write_hold_unconfirmed"
+  | "log_flush_hold_unconfirmed"
   | "startup_required"
   | "set_operation_pending"
   | "unsupported_work_commit"
@@ -212,6 +215,22 @@ export async function createDatabase(
   }
 }
 
+// Only connections opened for this runtime's named queue may authorize log changes.
+// A DatabaseSync location alone can still name a file that was replaced after open.
+const activeQueues = new WeakMap<DatabaseSync, DatabaseFile>();
+
+export function activeQueueMatches(db: DatabaseSync, path: string): boolean {
+  const expected = activeQueues.get(db);
+  if (!expected || expected.path !== path || db.location("main") !== path) return false;
+  const stat = lstatSync(path, { bigint: true });
+  return (
+    stat.isFile() &&
+    stat.nlink === 1n &&
+    fileIdentity(stat) === expected.identity &&
+    realpathSync.native(path) === path
+  );
+}
+
 export async function withDatabase<T>(
   sqlite: SqliteModule,
   paths: InitializationPaths,
@@ -233,12 +252,16 @@ export async function withDatabase<T>(
   let succeeded = false;
   try {
     await check();
+    if (!readOnly && file.path === paths.queue) {
+      activeQueues.set(db, { path: file.path, identity: file.identity });
+    }
     const result = await work(db, check);
     await check();
     if (beforeClose) await beforeClose();
     succeeded = true;
     return result;
   } finally {
+    activeQueues.delete(db);
     try {
       db.close();
     } catch {

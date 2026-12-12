@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   access,
+  appendFile,
   link,
   mkdir,
   open,
@@ -53,10 +54,10 @@ function initial(set = storeSetId, project = projectId) {
   return value(prepareEventCommit([event], project, limits));
 }
 
-function work(sequence = 2, project = projectId) {
+function workEvent(sequence = 2, project = projectId) {
   const envelope = eventEnvelope(sequence, project);
   const workId = `wrk_test${sequence}`;
-  const event = {
+  return {
     ...envelope,
     type: "work_created",
     workId,
@@ -70,7 +71,28 @@ function work(sequence = 2, project = projectId) {
       source: { kind: "cli" },
     },
   };
-  return value(prepareEventCommit([event], project, limits));
+}
+
+function work(sequence = 2, project = projectId) {
+  return value(prepareEventCommit([workEvent(sequence, project)], project, limits));
+}
+
+function workAndPlan() {
+  const creation = workEvent();
+  const planning = {
+    ...eventEnvelope(3, projectId),
+    type: "work_planning_started",
+    workId: creation.workId,
+    payload: {},
+    commit: { ...creation.commit, index: 2, count: 2 },
+  };
+  return value(
+    prepareEventCommit(
+      [{ ...creation, commit: { ...creation.commit, count: 2 } }, planning],
+      projectId,
+      limits,
+    ),
+  );
 }
 
 async function fixture(context: TestContext) {
@@ -349,6 +371,237 @@ describe.skipIf(process.platform !== "darwin")("event log file writer", () => {
       value: { end: first.length },
     });
     expect(await readFile(log)).toEqual(first);
+  });
+
+  it.for(["empty", "cut first", "first line", "cut second", "complete"] as const)(
+    "recovers an ordinary intent with a matching %s tail",
+    async (boundary, context) => {
+      const { options, log } = await fixture(context);
+      const first = initial().bytes;
+      const firstAnchor = value(await writeAndSync(options, first, null));
+      const earlier = work(8).bytes;
+      const base = value(await writeAndSync(options, earlier, firstAnchor));
+      const previous = Buffer.concat([first, earlier]);
+      const intent = workAndPlan();
+      const firstLineEnd = intent.bytes.indexOf(0x0a) + 1;
+      const utf8Cut = intent.bytes.indexOf(Buffer.from("회")) + 1;
+      expect(utf8Cut).toBeGreaterThan(1);
+      expect(utf8Cut).toBeLessThan(firstLineEnd);
+      const cuts = {
+        empty: 0,
+        "cut first": utf8Cut,
+        "first line": firstLineEnd,
+        "cut second": firstLineEnd + 15,
+        complete: intent.bytes.length,
+      };
+      const cut = cuts[boundary];
+      await appendFile(log, intent.bytes.subarray(0, cut));
+      const operations: string[] = [];
+      const io: EventLogFileIo = {
+        async truncate(file, end) {
+          operations.push(`truncate ${end}`);
+          await file.truncate(end);
+        },
+        async write(file, bytes, offset) {
+          operations.push("write");
+          expect(bytes.subarray(offset)).toEqual(intent.bytes.subarray(firstLineEnd));
+          return nativeWrite(file, bytes, offset);
+        },
+        async sync(file) {
+          operations.push("sync");
+          await file.sync();
+        },
+        async syncDirectory() {
+          operations.push("sync directory");
+        },
+      };
+      // Previously prepared bytes may exceed the current limit for new appends.
+      const tightened = { ...options, maxAppendBytes: 1 };
+      const disposition = value(
+        value(
+          await withEventLogWriter(
+            tightened,
+            (writer) => writer.recoverOrdinaryCommit(intent.bytes, base),
+            io,
+          ),
+        ),
+      );
+      const expectedOperations = {
+        empty: ["sync"],
+        "cut first": [`truncate ${base.end}`, "sync"],
+        "first line": ["write", "sync"],
+        "cut second": [`truncate ${base.end + firstLineEnd}`, "write", "sync"],
+        complete: ["sync"],
+      };
+      expect(operations).toEqual(expectedOperations[boundary]);
+      if (cut < firstLineEnd) {
+        expect(disposition).toEqual({ kind: "discarded", anchor: base });
+        expect(await readFile(log)).toEqual(previous);
+      } else {
+        const completed = Buffer.concat([previous, intent.bytes]);
+        expect(disposition).toEqual({
+          kind: "completed",
+          anchor: {
+            end: completed.length,
+            lastCommitId: intent.id,
+            sha256: createHash("sha256").update(completed).digest("hex"),
+            identity: base.identity,
+          },
+        });
+        expect(await readFile(log)).toEqual(completed);
+      }
+    },
+  );
+
+  it.for(["different tail", "long tail", "wrong anchor", "replaced inode"] as const)(
+    "leaves an ordinary log untouched and unflushed for a %s",
+    async (mismatch, context) => {
+      const { options, log } = await fixture(context);
+      const first = initial().bytes;
+      const base = value(await writeAndSync(options, first, null));
+      const intent = workAndPlan().bytes;
+      const tails = {
+        "different tail": Buffer.from("different"),
+        "long tail": Buffer.concat([intent, Buffer.from("extra")]),
+        "wrong anchor": intent.subarray(0, 17),
+        "replaced inode": intent.subarray(0, 17),
+      };
+      const before = Buffer.concat([first, tails[mismatch]]);
+      if (mismatch === "replaced inode") await rename(log, `${log}.saved`);
+      await writeFile(log, before);
+      const expectedBase = mismatch === "wrong anchor" ? { ...base, sha256: "stale" } : base;
+      const io = { write: vi.fn(nativeWrite), truncate: vi.fn(), sync: vi.fn() };
+
+      expect(
+        value(
+          await withEventLogWriter(
+            options,
+            (writer) => writer.recoverOrdinaryCommit(intent, expectedBase),
+            io,
+          ),
+        ),
+      ).toEqual({ ok: false, error: "base_mismatch" });
+      expect(io.truncate).not.toHaveBeenCalled();
+      expect(io.write).not.toHaveBeenCalled();
+      expect(io.sync).not.toHaveBeenCalled();
+      expect(await readFile(log)).toEqual(before);
+      if (mismatch === "replaced inode") expect(await readFile(`${log}.saved`)).toEqual(first);
+    },
+  );
+
+  it("checks the complete original intent against the bounded prior ledger before touching it", async (context) => {
+    const { options, log } = await fixture(context);
+    const firstBytes = initial().bytes;
+    const first = value(await writeAndSync(options, firstBytes, null));
+    const earlier = work(8).bytes;
+    const base = value(await writeAndSync(options, earlier, first));
+    const previous = Buffer.concat([firstBytes, earlier]);
+    const intent = workAndPlan().bytes;
+    const duplicateEvent = value(
+      prepareEventCommit([{ ...workEvent(9), id: "evt_test8" }], projectId, limits),
+    ).bytes;
+    const rejected = [
+      { bytes: intent.subarray(0, intent.length - 1), error: "invalid_commit" },
+      { bytes: firstBytes, error: "store_set_mismatch" },
+      { bytes: earlier, error: "invalid_commit" },
+      { bytes: duplicateEvent, error: "invalid_commit" },
+      { bytes: intent, error: "append_limit", maxBytes: base.end + intent.length - 1 },
+    ];
+    const io = { write: vi.fn(nativeWrite), truncate: vi.fn(), sync: vi.fn() };
+    for (const { bytes, error, maxBytes } of rejected) {
+      expect(
+        value(
+          await withEventLogWriter(
+            { ...options, maxAppendBytes: 1, maxSegmentBytes: maxBytes ?? options.maxSegmentBytes },
+            (writer) => writer.recoverOrdinaryCommit(bytes, base),
+            io,
+          ),
+        ),
+      ).toEqual({ ok: false, error });
+    }
+    expect(io.truncate).not.toHaveBeenCalled();
+    expect(io.write).not.toHaveBeenCalled();
+    expect(io.sync).not.toHaveBeenCalled();
+    expect(await readFile(log)).toEqual(previous);
+  });
+
+  it.for(["truncate", "write", "sync"] as const)(
+    "leaves the intent unresolved after an ordinary recovery %s failure",
+    async (failure, context) => {
+      const { options, log } = await fixture(context);
+      const first = initial().bytes;
+      const base = value(await writeAndSync(options, first, null));
+      const intent = workAndPlan().bytes;
+      const firstLineEnd = intent.indexOf(0x0a) + 1;
+      await appendFile(log, intent.subarray(0, firstLineEnd + 13));
+      const io: EventLogFileIo = {
+        async truncate(file, end) {
+          await file.truncate(end);
+          if (failure === "truncate") throw new Error("injected truncate failure");
+        },
+        async write(file, bytes, offset) {
+          if (failure === "write") throw new Error("injected write failure");
+          return nativeWrite(file, bytes, offset);
+        },
+        async sync() {
+          throw new Error("injected sync failure");
+        },
+      };
+      value(
+        await withEventLogWriter(
+          options,
+          async (writer) => {
+            expect(await writer.recoverOrdinaryCommit(intent, base)).toEqual({
+              ok: false,
+              error: failure === "sync" ? "sync_failed" : "append_uncertain",
+            });
+            expect(await writer.recoverOrdinaryCommit(intent, base)).toEqual({
+              ok: false,
+              error: "writer_needs_recovery",
+            });
+            expect(await writer.appendPrepared(intent, base)).toEqual({
+              ok: false,
+              error: "writer_needs_recovery",
+            });
+            expect(await writer.checkScope()).toEqual({ ok: true, value: undefined });
+            const retained = failure === "sync" ? intent : intent.subarray(0, firstLineEnd);
+            expect(value(await writer.inspectFirstSegment())?.bytes).toEqual(
+              Buffer.concat([first, retained]),
+            );
+          },
+          io,
+        ),
+      );
+    },
+  );
+
+  it("snapshots an ordinary intent and base before any await and rejects overlapping operations", async (context) => {
+    const { options, log } = await fixture(context);
+    const first = initial().bytes;
+    const base = { ...value(await writeAndSync(options, first, null)) };
+    const intent = workAndPlan();
+    const original = Buffer.from(intent.bytes);
+    await appendFile(log, original.subarray(0, original.indexOf(0x0a) + 1));
+
+    const result = value(
+      await withEventLogWriter(options, async (writer) => {
+        const pending = writer.recoverOrdinaryCommit(intent.bytes, base);
+        intent.bytes.fill(0);
+        base.end = 1;
+        base.identity = "mutated";
+        expect(await writer.recoverOrdinaryCommit(intent.bytes, base)).toEqual({
+          ok: false,
+          error: "append_busy",
+        });
+        expect(await writer.inspectFirstSegment()).toEqual({ ok: false, error: "append_busy" });
+        return value(await pending);
+      }),
+    );
+    expect(result).toMatchObject({
+      kind: "completed",
+      anchor: { lastCommitId: intent.id, end: first.length + original.length },
+    });
+    expect(await readFile(log)).toEqual(Buffer.concat([first, original]));
   });
 
   it("bounds inspection before reading the physical segment", async (context) => {

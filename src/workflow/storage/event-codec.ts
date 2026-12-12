@@ -1,4 +1,5 @@
 import { types } from "node:util";
+import { parseJsonTokens, type IntegerTokens } from "../strict-json.js";
 import {
   canonicalJson,
   err,
@@ -107,8 +108,6 @@ function ordinarySource(
     if (causingTaskId) return { kind, causingTaskId };
   }
 }
-
-type IntegerTokens = WeakMap<object, Set<string>>;
 
 function exactPositiveInteger(
   owner: unknown,
@@ -254,54 +253,15 @@ function validateEvent(
   });
 }
 
-/** Inspect property names after JSON.parse has verified the grammar. */
-function hasDuplicateJsonKey(text: string): boolean {
-  const objects: Set<string>[] = [];
-  for (let index = 0; index < text.length; index += 1) {
-    const token = text[index];
-    if (token === "{") objects.push(new Set());
-    else if (token === "}") objects.pop();
-    else if (token === '"') {
-      const start = index;
-      for (index += 1; text[index] !== '"'; index += 1) {
-        if (text[index] === "\\") index += 1;
-      }
-      let next = index + 1;
-      while (/[ \t\r\n]/.test(text[next] ?? "")) next += 1;
-      if (text[next] !== ":") continue;
-      const keys = objects[objects.length - 1]!;
-      const key = JSON.parse(text.slice(start, index + 1)) as string;
-      if (keys.has(key)) return true;
-      keys.add(key);
-    }
-  }
-  return false;
-}
-
 /** Decode one complete line. Error codes carry no input text or field values. */
 export function decodeStoredEvent(
   text: string,
   expectedProjectId: ProjectId,
 ): Result<StoredWorkflowEvent, EventCodecError> {
-  const tokens: IntegerTokens = new WeakMap();
-  let input: unknown;
-  try {
-    input = JSON.parse(
-      text,
-      function (this: object, key: string, value: unknown, context?: { source: string }) {
-        // Node 24 provides the original numeric token before its precision is lost.
-        if (typeof value === "number" && context && /^[1-9][0-9]*$/.test(context.source)) {
-          let fields = tokens.get(this);
-          if (!fields) tokens.set(this, (fields = new Set()));
-          fields.add(key);
-        }
-        return value;
-      },
-    );
-  } catch {
-    return err("invalid_json");
-  }
-  if (hasDuplicateJsonKey(text)) return err("duplicate_json_key");
+  const parsed = parseJsonTokens(text);
+  if (!parsed) return err("invalid_json");
+  const { input, tokens, duplicates } = parsed;
+  if (duplicates.all.size > 0) return err("duplicate_json_key");
   const event = validateEvent(input, expectedProjectId, tokens);
   if (event.ok && !canonicalJson(event.value).ok) return err("invalid_json_value");
   return event;

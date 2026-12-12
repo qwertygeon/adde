@@ -33,5 +33,10 @@
     "path": "test/integration/owned-child-cleanup.test.ts",
     "sha256": "60c599a85e5134ac5e95c78cdea0921bcc912afb1a6d96d0d549841ec832090b",
     "tokens": ["childProcess", "processStart"]
+  },
+  {
+    "path": "test/workflow/work-store-process.test.ts",
+    "sha256": "3afd4239979c6a08441583ca835f1063a0749e8fc21100c300db5d059b30b739",
+    "tokens": ["childProcess"]
   }
 ]

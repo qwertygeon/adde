@@ -112,6 +112,9 @@ const SCHEMAS = {
   },
 } as const;
 
+// A future queue layout can reuse the exact v2 objects without changing the active version.
+export const QUEUE_V2_TABLES = Object.freeze(SCHEMAS.queue);
+
 export function statement(db: DatabaseSync, sql: string) {
   const query = db.prepare(sql);
   query.setReadBigInts(true);
@@ -128,20 +131,31 @@ export function schemaVersion(db: DatabaseSync, role: InitializationDbRole): 0 |
   const version = statement(db, "PRAGMA user_version").get()?.["user_version"];
   const applicationId = statement(db, "PRAGMA application_id").get()?.["application_id"];
   const legacy = LEGACY_SCHEMAS[role];
-  const expected = new Map(Object.entries<string>(version === 1n ? legacy.tables : SCHEMAS[role]));
+  if (version === 0n && applicationId === 0n) {
+    requireSchemaObjects(db, {});
+    return 0;
+  }
+  if (
+    (version !== 1n && version !== BigInt(SCHEMA_VERSION)) ||
+    applicationId !== BigInt(legacy.applicationId)
+  )
+    fail("unsupported_schema");
+  requireSchemaObjects(db, version === 1n ? legacy.tables : SCHEMAS[role]);
+  return version === 1n ? 1 : SCHEMA_VERSION;
+}
+
+export function requireSchemaObjects(
+  db: DatabaseSync,
+  tables: Readonly<Record<string, string>>,
+): void {
+  const expected = new Map(Object.entries(tables));
   const actual = db
     .prepare(
       `SELECT type, name, CASE WHEN length(CAST(sql AS BLOB)) <= 4096 THEN sql END AS sql
-       FROM sqlite_schema WHERE substr(name, 1, 7) <> 'sqlite_' LIMIT ?`,
+       FROM main.sqlite_schema WHERE substr(name, 1, 7) <> 'sqlite_' LIMIT ?`,
     )
     .all(expected.size + 1);
-  if (version === 0n && applicationId === 0n && actual.length === 0) return 0;
-  if (
-    (version !== 1n && version !== BigInt(SCHEMA_VERSION)) ||
-    applicationId !== BigInt(legacy.applicationId) ||
-    actual.length !== expected.size
-  )
-    fail("unsupported_schema");
+  if (actual.length !== expected.size) fail("unsupported_schema");
   for (const row of actual) {
     const name = row["name"];
     if (typeof name !== "string") fail("unsupported_schema");
@@ -154,7 +168,6 @@ export function schemaVersion(db: DatabaseSync, role: InitializationDbRole): 0 |
       fail("unsupported_schema");
     expected.delete(name);
   }
-  return version === 1n ? 1 : SCHEMA_VERSION;
 }
 
 export function createSchema(db: DatabaseSync, role: InitializationDbRole): void {

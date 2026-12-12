@@ -46,7 +46,7 @@ export type StoreInitializationError =
   | "sqlite_open_failed"
   | "sqlite_close_failed";
 
-class InitializationError extends Error {
+export class InitializationError extends Error {
   constructor(readonly code: StoreInitializationError) {
     super(code);
   }
@@ -131,6 +131,12 @@ export interface DatabaseFile {
   readonly identity: string | null;
 }
 
+/** A reader may pin existing WAL files. A writer may legitimately create or replace them. */
+export interface DatabaseObservation extends DatabaseFile {
+  readonly wal: string | null;
+  readonly shm: string | null;
+}
+
 async function regularIdentity(path: string): Promise<string | null> {
   try {
     const stat = await lstat(path, { bigint: true });
@@ -146,6 +152,14 @@ export async function inspectDatabase(
   paths: InitializationPaths,
   path: string,
 ): Promise<DatabaseFile> {
+  const { identity } = await observeDatabase(paths, path);
+  return { path, identity };
+}
+
+export async function observeDatabase(
+  paths: InitializationPaths,
+  path: string,
+): Promise<DatabaseObservation> {
   try {
     await checkDirectory(paths.directory);
     const identity = await regularIdentity(path);
@@ -160,7 +174,7 @@ export async function inspectDatabase(
     }
     await checkDirectory(paths.directory);
     if (identity !== (await regularIdentity(path))) fail("unsafe_path");
-    return { path, identity };
+    return { path, identity, wal, shm };
   } catch {
     return fail("unsafe_path");
   }

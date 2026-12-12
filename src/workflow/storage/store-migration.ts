@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { parseUtcInstant, type ProjectId } from "../domain/index.js";
+import { type ProjectId } from "../domain/index.js";
 import type { SqliteModule } from "../sqlite.js";
 import { fail, withDatabase, type DatabaseFile, type InitializationPaths } from "./store-files.js";
 import {
@@ -14,7 +14,6 @@ import {
 } from "./store-init-sqlite.js";
 import {
   createMigrationBackup,
-  isMigrationBackupName,
   reopenMigrationBackup,
   type BackupSnapshot,
   type MigrationBackup,
@@ -29,6 +28,8 @@ import {
   type InitializationDbRole,
 } from "./store-schema.js";
 
+import { readMigrations, type MigrationRecord } from "./store-migration-records.js";
+
 interface MigrationInput {
   readonly sqlite: SqliteModule;
   readonly paths: InitializationPaths;
@@ -38,15 +39,6 @@ interface MigrationInput {
   readonly intent: InitialStoreIntent | null;
   readonly maxSegmentBytes: number;
   check(): Promise<void>;
-}
-
-interface MigrationRecord {
-  readonly role: InitializationDbRole;
-  readonly projectId: ProjectId;
-  readonly storeSetId: string | null;
-  readonly backup: MigrationBackup;
-  readonly migratedAt: string;
-  readonly status: "planned" | "applied";
 }
 
 type InitialState = InitializationQueueState | InitializationProjectionState;
@@ -60,62 +52,6 @@ type Probe =
     };
 
 type MigrationScope = Pick<MigrationInput, "projectId" | "maxSegmentBytes">;
-
-function readMigrations(db: DatabaseSync, role: InitializationDbRole, input: MigrationScope) {
-  const rows = statement(
-    db,
-    `SELECT role, from_version, to_version,
-       CASE WHEN length(project_id) <= ? THEN project_id END AS project_id,
-       CASE WHEN length(CAST(store_set_id AS BLOB)) <= ? THEN store_set_id
-         WHEN store_set_id IS NOT NULL THEN 1 END AS store_set_id,
-       CASE WHEN length(backup_name) <= 64 THEN backup_name END AS backup_name,
-       CASE WHEN length(backup_sha256) = 64 THEN backup_sha256 END AS backup_sha256,
-       CASE WHEN length(migrated_at) = 24 THEN migrated_at END AS migrated_at, status
-     FROM schema_migrations LIMIT 3`,
-  ).all(input.projectId.length, input.maxSegmentBytes);
-  const result: Record<InitializationDbRole, MigrationRecord | null> = {
-    queue: null,
-    projection: null,
-  };
-  for (const row of rows) {
-    const migrationRole = row["role"];
-    const storeSetId = row["store_set_id"];
-    const name = row["backup_name"];
-    const sha256 = row["backup_sha256"];
-    const migratedAt = row["migrated_at"];
-    const status = row["status"];
-    if (
-      (migrationRole !== "queue" && migrationRole !== "projection") ||
-      result[migrationRole] !== null ||
-      (role === "projection" && migrationRole !== role) ||
-      row["from_version"] !== 1n ||
-      row["to_version"] !== BigInt(SCHEMA_VERSION) ||
-      row["project_id"] !== input.projectId ||
-      (storeSetId !== null && (typeof storeSetId !== "string" || storeSetId.length === 0)) ||
-      typeof name !== "string" ||
-      !isMigrationBackupName(name, migrationRole) ||
-      typeof sha256 !== "string" ||
-      sha256.length !== 64 ||
-      !/^[0-9a-f]+$/.test(sha256) ||
-      typeof migratedAt !== "string" ||
-      !parseUtcInstant(migratedAt).ok ||
-      (status !== "applied" &&
-        (status !== "planned" || role !== "queue" || migrationRole !== "projection"))
-    ) {
-      fail("migration_failed");
-    }
-    result[migrationRole] = {
-      role: migrationRole,
-      projectId: input.projectId,
-      storeSetId,
-      backup: { name, sha256 },
-      migratedAt,
-      status,
-    };
-  }
-  if (role === "queue" && result.projection && !result.queue) fail("migration_failed");
-  return result;
-}
 
 /** Preflight for every new writer and for reopening the current format. Only startup migrates. */
 export async function requireCurrentStores(

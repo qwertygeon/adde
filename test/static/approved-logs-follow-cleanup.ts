@@ -159,6 +159,10 @@ const approvedHashes = new Map([
     "test/integration/factory-reset.test.ts",
     "f412dfa7e471f83f17b367b3b11dfb74b3e4b6c7d86cebe9dc97a95a75dee4e2",
   ],
+  [
+    "test/integration/turn-abort-surfacing.test.ts",
+    "e342052af269d94fe445fc91bbbbb9136b3a502c28d88875078e4a2f5f2cb119",
+  ],
 ]);
 const root = new URL("../../", import.meta.url);
 

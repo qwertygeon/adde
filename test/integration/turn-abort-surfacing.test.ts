@@ -182,7 +182,14 @@ describe("턴 중단 5경로의 표면화", () => {
     await runFirstTurn(sm, created.sid);
 
     // 상주 엔진이 죽은 뒤 재투입이 실패하는 상황 — 캐시된 세션이 살아 있으면 open 이 불리지 않는다.
+    // turn_end가 기록된 뒤에도 엔진 연결과 첫 턴 정리가 끝나지 않았을 수 있다.
+    await waitFor(
+      () =>
+        sm.turnRunner(created.sid)?.state() === "idle" && sm.get(created.sid)?.engineRef != null,
+      { timeoutMs: 12_000 },
+    );
     const engineRef = sm.get(created.sid)!.engineRef!;
+    expect(fakeDriver.control.isAlive(engineRef)).toBe(true);
     fakeDriver.control.crash(engineRef);
     fakeDriver.control.failNextOpen("엔진 기동 거부");
 

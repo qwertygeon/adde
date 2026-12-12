@@ -28,11 +28,19 @@ export interface CancellationRecords {
   readonly refused: ReadonlyMap<string, ReplayRefused>;
 }
 
-function applyEffect(record: Acceptance, effect: CancellationEffect, current: StoredWork) {
+type Policy = "interchange" | "queue";
+
+function applyEffect(
+  record: Acceptance,
+  effect: CancellationEffect,
+  current: StoredWork,
+  policy: Policy,
+) {
   const { target, requestId, keyId } = record.event.payload;
   const { origin } = effect.payload;
   if (
     record.effect ||
+    (policy === "queue" && record.initialRevision !== current.aggregate.work.revision) ||
     isTerminalWorkState(current.aggregate.work.state) ||
     effect.workId !== target ||
     origin.controlRequestId !== requestId ||
@@ -46,7 +54,12 @@ function applyEffect(record: Acceptance, effect: CancellationEffect, current: St
   return { aggregate, success };
 }
 
-function checkCompletion(record: Acceptance, event: CancellationCompleted, work: WorkRecord) {
+function checkCompletion(
+  record: Acceptance,
+  event: CancellationCompleted,
+  work: WorkRecord,
+  policy: Policy,
+) {
   const { outcome } = event.payload;
   if (outcome.kind === "succeeded") {
     if (record.effect?.commitId !== outcome.commitId || record.effect.revision !== outcome.revision)
@@ -54,25 +67,37 @@ function checkCompletion(record: Acceptance, event: CancellationCompleted, work:
     return;
   }
   if (record.effect) fail("invalid_work_state");
-  // Another request can cancel this Work between judgment and recording the result.
+  // Interchange permits a later cancellation between judgment and recording. The queue
+  // holds a single writer lease from a failed or rejected judgment through its commit.
+  const terminal = isTerminalWorkState(work.state);
   if (outcome.kind === "failed") {
-    if (record.terminalAtAcceptance) fail("invalid_work_state");
+    if (
+      record.terminalAtAcceptance ||
+      (policy === "queue" && (terminal || work.revision !== record.initialRevision))
+    )
+      fail("invalid_work_state");
     return;
   }
   // The domain checks input shape before checking whether the Work is terminal.
   if (outcome.code === "invalid_input") return;
-  const terminal = isTerminalWorkState(work.state);
   if (outcome.code === "terminal_subject") {
     if (!terminal) fail("invalid_work_state");
     return;
   }
+  if (
+    policy === "queue" &&
+    (terminal ||
+      outcome.expectedRevision !== record.initialRevision ||
+      outcome.observedRevision !== work.revision)
+  )
+    fail("invalid_work_state");
   // Each ordinary Work commit advances exactly one revision. Control entries advance none.
   const lastLive = terminal ? work.revision - 1 : work.revision;
   if (outcome.observedRevision < record.initialRevision || outcome.observedRevision > lastLive)
     fail("invalid_work_state");
 }
 
-export function cancellationFold() {
+export function cancellationFold(policy: Policy) {
   const accepted = new Map<string, Acceptance>(),
     refused = new Map<string, ReplayRefused>();
   function apply(works: Map<WorkId, StoredWork>, event: CancellationEvent) {
@@ -97,11 +122,11 @@ export function cancellationFold() {
     const current = works.get(target);
     if (!current) fail("invalid_work_state");
     if (event.type === "work_canceled") {
-      const { aggregate, success } = applyEffect(record, event, current);
+      const { aggregate, success } = applyEffect(record, event, current, policy);
       works.set(target, { ...current, aggregate });
       accepted.set(event.causationId, { ...record, effect: success });
     } else {
-      checkCompletion(record, event, current.aggregate.work);
+      checkCompletion(record, event, current.aggregate.work, policy);
       accepted.set(event.causationId, { ...record, completion: event });
     }
   }

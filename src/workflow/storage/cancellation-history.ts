@@ -6,19 +6,23 @@ import {
   type ProjectId,
   type WorkId,
 } from "../domain/index.js";
-import type { CancellationCompleted, CancellationOutcome } from "./cancellation-codec.js";
+import type {
+  CancellationCompleted,
+  CancellationOutcome,
+  ReplayRefused,
+} from "./cancellation-codec.js";
 import type { Acceptance, Success, CancellationRecords } from "./cancellation-fold.js";
 import { entity } from "./event-fields.js";
-import { fail } from "./store-files.js";
+import { fail, InitializationError } from "./store-files.js";
 import { verifyAnchor } from "./store-initialization.js";
 import { readHistory } from "./work-history.js";
-import { verifyBoundary, type WorkBoundary } from "./work-intent.js";
+import { verifyBoundary, type HistoryBoundary, type WorkBoundary } from "./work-intent.js";
 
 type Scope = Pick<WorkBoundary, "projectId" | "storeSetId">;
 
 /** Only the storage layer supplies this snapshot, including the independently read queue boundary. */
 export interface CancellationSnapshot {
-  readonly boundary: WorkBoundary;
+  readonly boundary: HistoryBoundary | WorkBoundary;
   readonly identity: string;
   readonly prefix: Buffer;
 }
@@ -42,7 +46,12 @@ function readEvidence(scope: Scope, snapshot: CancellationSnapshot): Evidence {
   )
     fail("store_set_diverged");
   verifyAnchor(prefix, identity, boundary.anchor);
-  const history = readHistory(prefix, projectId, storeSetId, "with_cancellations");
+  const history = readHistory(
+    prefix,
+    projectId,
+    storeSetId,
+    boundary.queueFormat === 3 ? "queue" : "with_cancellations",
+  );
   verifyBoundary(boundary, history);
   return { projectId, storeSetId, ...history.cancellations };
 }
@@ -81,7 +90,18 @@ export type RefusalResponse = ResponseFields & {
   readonly outcome: { readonly code: "nonce_reused" };
 };
 
-function response(
+export function refusalResponse(projectId: ProjectId, event: ReplayRefused): RefusalResponse {
+  return {
+    v: 1,
+    projectId,
+    requestId: event.payload.requestId,
+    type: event.type,
+    eventId: event.id,
+    outcome: { code: event.payload.reason },
+  };
+}
+
+export function completionResponse(
   projectId: ProjectId,
   requestId: ControlRequestId,
   event: CancellationCompleted,
@@ -123,14 +143,7 @@ export function inspectCancellationClaim(
         return { kind: "unavailable" };
       return {
         kind: "refused",
-        response: {
-          v: 1,
-          projectId,
-          requestId,
-          type: refusal.type,
-          eventId: refusal.id,
-          outcome: { code: refusal.payload.reason },
-        },
+        response: refusalResponse(projectId, refusal),
       };
     }
     if (claim.kind !== "original") return { kind: "unavailable" };
@@ -138,7 +151,10 @@ export function inspectCancellationClaim(
     if (!item || !matches(item, claim) || item.event.payload.keyId !== keyId)
       return { kind: "unavailable" };
     if (item.completion)
-      return { kind: "completed", response: response(projectId, requestId, item.completion) };
+      return {
+        kind: "completed",
+        response: completionResponse(projectId, requestId, item.completion),
+      };
     if (item.effect) return { kind: "canceled", effect: item.effect };
     return { kind: "accepted" };
   } catch {
@@ -152,6 +168,7 @@ export interface CancellationHistoryReader {
 }
 
 type Lookup =
+  | { readonly kind: "busy"; readonly retryable: true }
   | { readonly kind: "denied" | "unavailable" }
   | { readonly kind: "found"; readonly response: CompletionResponse };
 
@@ -192,9 +209,11 @@ export async function lookupCancellation(
       found = item;
     }
     return found?.completion
-      ? { kind: "found", response: response(projectId, requestId, found.completion) }
+      ? { kind: "found", response: completionResponse(projectId, requestId, found.completion) }
       : { kind: "unavailable" };
-  } catch {
+  } catch (cause) {
+    if (cause instanceof InitializationError && cause.code === "writer_busy")
+      return { kind: "busy", retryable: true };
     return { kind: "unavailable" };
   }
 }

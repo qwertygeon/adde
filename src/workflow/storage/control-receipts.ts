@@ -170,21 +170,23 @@ export function controlDigest(db: DatabaseSync, history?: WorkHistory): string |
 }
 
 // The queue cursor remains at the prior commit while the log is being flushed.
-// Bind the claim and its prepared-log hash outside the replaceable intent row.
+// Bind the control intent and its prepared-log hash outside the replaceable intent row.
 function pendingDigest(db: DatabaseSync, confirmed: string | null): string | null {
   const row = one(
     db,
     `SELECT
     CASE WHEN octet_length(mutations_json) <= 524288 THEN mutations_json END AS changes,
     CASE WHEN octet_length(preconditions_json) <= 524288 THEN preconditions_json END AS checks, log_failure
-    FROM main.commit_intents WHERE substr(mutations_json,1,9)='{"claim":'`,
+    FROM main.commit_intents WHERE substr(mutations_json,1,9)='{"claim":'
+      OR substr(mutations_json,1,14)='{"settlement":'`,
   );
   if (!row) return confirmed;
   const changes = row["changes"],
     checks = row["checks"];
   if (typeof changes !== "string" || typeof checks !== "string") fail("store_set_diverged");
+  const kind = changes.startsWith('{"claim":') ? "pending-claim-v1" : "pending-settlement-v1";
   return createHash("sha256")
-    .update(JSON.stringify(["pending-claim-v1", confirmed, changes, checks, row["log_failure"]]))
+    .update(JSON.stringify([kind, confirmed, changes, checks, row["log_failure"]]))
     .digest("hex");
 }
 
@@ -197,7 +199,7 @@ export function writeControlDigest(db: DatabaseSync, digest: string | null) {
     fail("store_set_diverged");
 }
 
-export function bindPendingClaim(db: DatabaseSync, confirmed: string | null) {
+export function bindControlIntent(db: DatabaseSync, confirmed: string | null) {
   const digest = pendingDigest(db, confirmed);
   if (!digest || digest === confirmed) fail("store_set_diverged");
   writeControlDigest(db, digest);

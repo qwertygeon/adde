@@ -4,7 +4,7 @@ import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { permitsControlAppend } from "./work-intent.js";
+import { intentReadLimit, permitsControlAppend } from "./work-intent.js";
 import { errCode } from "../../shared/errors.js";
 import { isSafeSegment, projectPaths, vaultPaths } from "../../shared/paths.js";
 import {
@@ -33,7 +33,10 @@ export interface EventLogWriterOptions {
   readonly projectSlug: string;
   readonly projectId: ProjectId;
   readonly storeSetId: string;
+  /** Capacity for new log bytes. Older callers also use it as their read budget. */
   readonly maxSegmentBytes: number;
+  /** Separate read bound for each of the physical segment and the queue's prepared bytes. */
+  readonly maxReadSegmentBytes?: number;
   readonly maxAppendBytes: number;
 }
 
@@ -78,6 +81,8 @@ export interface OrdinaryCommitRecovery {
 export interface EventLogWriter {
   /** Read the named segment under this lease, including any interrupted line. */
   inspectFirstSegment(): Promise<Result<FirstSegment | null, EventLogFileError>>;
+  /** Read at most the requested confirmed range, without using the tail or priming an append. */
+  inspectPrefix(end: number): Promise<Result<FirstSegment | null, EventLogFileError>>;
   /** Recheck the lease and canonical event directory before another store changes. */
   checkScope(): Promise<Result<void, EventLogFileError>>;
   /** Append one commit's exact bytes from trusted bounded preparation, using the caller's prior anchor. */
@@ -197,8 +202,9 @@ async function readSnapshot(
   context: AppendContext,
   file: FileHandle,
   before: BigIntStats,
+  end = Number(before.size),
 ): Promise<Buffer> {
-  const bytes = Buffer.alloc(Number(before.size));
+  const bytes = Buffer.alloc(end);
   for (let offset = 0; offset < bytes.length;) {
     const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
     if (bytesRead <= 0) throw new PathIdentityError();
@@ -210,6 +216,7 @@ async function readSnapshot(
 
 async function inspectFirstSegment(
   context: AppendContext,
+  end?: number,
 ): Promise<Result<FirstSegment | null, EventLogFileError>> {
   const { options, path } = context;
   let file: FileHandle;
@@ -240,10 +247,15 @@ async function inspectFirstSegment(
   let result: Result<FirstSegment, EventLogFileError>;
   try {
     const before = await checkNamedLog(context, file);
-    result =
-      before.size > BigInt(options.maxSegmentBytes)
-        ? err("append_limit")
-        : ok({ bytes: await readSnapshot(context, file, before), identity: fileIdentity(before) });
+    if (end !== undefined && (!positiveSize(end) || BigInt(end) > before.size))
+      result = err("base_mismatch");
+    else if ((end ?? before.size) > (options.maxReadSegmentBytes ?? options.maxSegmentBytes))
+      result = err("append_limit");
+    else
+      result = ok({
+        bytes: await readSnapshot(context, file, before, end),
+        identity: fileIdentity(before),
+      });
   } catch (cause) {
     result = err(cause instanceof PathIdentityError ? "unsafe_path" : "log_read_failed");
   }
@@ -283,7 +295,10 @@ async function appendToDisk(
   }
   if (base !== null) {
     if (!positiveSize(base.end)) return err("base_mismatch");
-    if (base.end > options.maxSegmentBytes - bytes.length) return err("append_limit");
+    const limit = recovering
+      ? intentReadLimit(options, base.end)
+      : options.maxSegmentBytes - base.end;
+    if (bytes.length > limit) return err("append_limit");
   }
 
   let file: FileHandle | undefined;
@@ -314,6 +329,8 @@ async function appendToDisk(
     if (before.size < BigInt(baseEnd) || before.size > BigInt(baseEnd + maxTail)) {
       return err("base_mismatch");
     }
+    if (before.size > BigInt(options.maxReadSegmentBytes ?? options.maxSegmentBytes))
+      return err("append_limit");
     const observedBytes = await readSnapshot(context, file, before);
     const prefix = observedBytes.subarray(0, baseEnd);
     const tail = observedBytes.subarray(baseEnd);
@@ -334,6 +351,10 @@ async function appendToDisk(
     const end = baseEnd + retainedTail;
     const expected = discarded ? prefix : combined;
     const remaining = bytes.subarray(discarded ? bytes.length : retainedTail);
+    // Finishing or discarding an observed line needs no new space. A multi-line recovery
+    // that must append missing events still has to fit the configured write capacity.
+    if (remaining.length > 0 && end > options.maxSegmentBytes - remaining.length)
+      return err("append_limit");
 
     if (!sameSnapshot(before, await checkNamedLog(context, file))) return err("base_mismatch");
     if (
@@ -420,6 +441,9 @@ export async function withEventLogWriter<T>(
     typeof options.storeSetId !== "string" ||
     options.storeSetId.length === 0 ||
     !positiveSize(options.maxSegmentBytes) ||
+    (options.maxReadSegmentBytes !== undefined &&
+      (!positiveSize(options.maxReadSegmentBytes) ||
+        options.maxReadSegmentBytes < options.maxSegmentBytes)) ||
     !positiveSize(options.maxAppendBytes) ||
     options.maxAppendBytes > options.maxSegmentBytes
   ) {
@@ -493,7 +517,7 @@ export async function withEventLogWriter<T>(
           needsRecovery = true;
           return err("base_mismatch");
         }
-        limit -= snapshot.base.end;
+        limit = intentReadLimit(options, snapshot.base.end);
       }
       if (!positiveSize(bytes.byteLength) || bytes.byteLength > limit) {
         if (recovering) needsRecovery = true;
@@ -522,6 +546,7 @@ export async function withEventLogWriter<T>(
         if (result.ok) inspectedIdentity = result.value?.identity ?? null;
         return result;
       }),
+    inspectPrefix: (end) => runOperation(() => inspectFirstSegment(context, end)),
     checkScope: () =>
       runOperation(async () => {
         try {

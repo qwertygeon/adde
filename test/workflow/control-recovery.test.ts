@@ -356,15 +356,19 @@ describe("recovering an authenticated submission", () => {
     },
   );
 
-  for (const version of [2, 3]) {
+  for (const version of [2, 3, "3 with claims"]) {
     it.for(["write", "sync"])(
       "retains the ordinary work error and warning on queue " +
         version +
         " after failed %s and hold",
       async (point, context) => {
-        const s = await workStore(context);
+        const claims = version === "3 with claims" ? await claimFixture(context) : null;
+        const s = claims ?? (await workStore(context));
         if (version === 3) mustOk(await upgradeControlQueue(sqlite, s.options));
-        const { creation } = newWork(await s.read());
+        const first = claims && mustOk(await claims.claim());
+        const replay = claims && mustOk(await claims.claim("replay"));
+        const basis = await s.read();
+        const creation = claims ? claims.work.plan(basis) : newWork(basis).creation;
         class CannotHold extends sqlite.DatabaseSync {
           override prepare(sql: string) {
             if (sql.includes("UPDATE main.commit_intents SET log_failure"))
@@ -394,7 +398,14 @@ describe("recovering an authenticated submission", () => {
         expect(await readWorkStore(sqlite, s.options)).toMatchObject({ error: "pending_commit" });
         const repaired = mustOk(await recoverWorkStore(sqlite, s.options));
         expect(repaired.kind).toBe(point === "write" ? "discarded" : "completed");
-        expect(repaired.works).toHaveLength(point === "write" ? 0 : 1);
+        if (claims) {
+          expect(repaired.works).toEqual([
+            point === "write" ? claims.work.created : claims.work.planned,
+          ]);
+          expect(mustOk(await claims.find())).toStrictEqual(first);
+          expect(mustOk(await claims.find("replay"))).toStrictEqual(replay);
+          expect(claims.counts()).toEqual(rows(1, 1));
+        } else expect(repaired.works).toHaveLength(point === "write" ? 0 : 1);
       },
     );
   }

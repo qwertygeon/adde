@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { Result } from "../domain/index.js";
+import { err, ok, type Result } from "../domain/index.js";
+import type { CancellationSnapshot } from "./cancellation-history.js";
 import type { SqliteModule } from "../sqlite.js";
 import {
   withEventLogWriter,
@@ -47,6 +48,7 @@ import {
   holdWorkIntent,
   pendingWork,
   readBoundary,
+  readHistoryBoundary,
   requireQueue,
   resolveWorkIntent,
   verifyBoundary,
@@ -60,6 +62,13 @@ export type WorkStoreOptions = StoreInitializationOptions & {
   readonly setOperation: "clear" | "incomplete";
 };
 
+/** A response must remain readable when the size allowed for new records changes. */
+export type CancellationStoreOptions = WorkStoreOptions & { readonly maxReadSegmentBytes: number };
+
+export type ControlHoldError = "log_write_hold_unconfirmed" | "log_flush_hold_unconfirmed";
+export type ControlStoreError =
+  StoreInitializationError | ControlHoldError | "control_queue_required";
+
 export interface WorkSession {
   readonly paths: InitializationPaths;
   readonly options: WorkStoreOptions;
@@ -69,7 +78,10 @@ export interface WorkSession {
   readonly history: WorkHistory;
   readonly pending: ReturnType<typeof pendingWork>;
   readonly check: () => Promise<void>;
-  readonly publish: (intent: WorkIntent | null, next: WorkHistory) => Promise<Publication>;
+  readonly publish: (
+    intent: WorkIntent | null,
+    next: WorkHistory,
+  ) => Promise<Result<Publication, ControlHoldError>>;
 }
 
 interface Publication {
@@ -151,7 +163,7 @@ async function session<T>(
     projection,
     projectId: options.projectId,
     storeSetId: options.storeSetId,
-    maxSegmentBytes: options.maxSegmentBytes,
+    maxSegmentBytes: options.maxReadSegmentBytes ?? options.maxSegmentBytes,
   });
   const checkFiles =
     migrationFiles ??
@@ -176,7 +188,7 @@ async function session<T>(
         const history = readQueueHistory(prefix, base);
         if (base.queueFormat === 3) verifiedControlDigest(db, history);
         verifyBoundary(base, history);
-        const pending = pendingWork(db, base, prefix, history, options.maxSegmentBytes);
+        const pending = pendingWork(db, base, prefix, history, options);
         const tail = log.bytes.subarray(prefix.length);
         if (!tail.equals(pending?.intent.bytes.subarray(0, tail.length) ?? Buffer.alloc(0))) {
           fail("store_set_diverged");
@@ -247,14 +259,14 @@ async function session<T>(
                 value(await writer.checkScope());
                 holdWorkIntent(db, intent, failure);
               } catch {
-                if (!intent.claim) {
+                if (!intent.claim && !intent.settlement) {
                   // Preserve the existing ordinary Work error contract on both queue versions.
                   console.warn("workflow_work_log_hold_failed");
                   fail(failure);
                 }
                 // A lost COMMIT response and an unrecorded hold are indistinguishable here.
                 // Stop admission. Explicit startup must consult the durable intent and reflush.
-                fail(
+                return err(
                   failure === "log_unflushable"
                     ? "log_flush_hold_unconfirmed"
                     : "log_write_hold_unconfirmed",
@@ -289,7 +301,7 @@ async function session<T>(
             if (intent)
               resolveWorkIntent(db, intent, applied ? { history: confirmed, anchor } : null);
           });
-          return { kind, history: confirmed, anchor };
+          return ok({ kind, history: confirmed, anchor });
         },
       });
     },
@@ -297,10 +309,10 @@ async function session<T>(
   );
 }
 
-function withWorkLease<T>(
+function withLogLease<T>(
   sqlite: SqliteModule,
   input: WorkStoreOptions,
-  action: (context: Context) => Promise<T>,
+  action: (context: Omit<Context, "projection">) => Promise<T>,
   io?: EventLogFileIo,
 ): Promise<Result<T, StoreInitializationError>> {
   return run(async () => {
@@ -312,13 +324,61 @@ function withWorkLease<T>(
         options,
         async (writer) => {
           const queue = await inspectDatabase(paths, paths.queue);
-          const projection = await inspectDatabase(paths, paths.projection);
-          return action({ sqlite, options, paths, writer, queue, projection });
+          return action({ sqlite, options, paths, writer, queue });
         },
         io,
       ),
     );
   }, "invalid_work_state");
+}
+
+function withWorkLease<T>(
+  sqlite: SqliteModule,
+  input: WorkStoreOptions,
+  action: (context: Context) => Promise<T>,
+  io?: EventLogFileIo,
+): Promise<Result<T, StoreInitializationError>> {
+  return withLogLease(
+    sqlite,
+    input,
+    async (context) => {
+      const projection = await inspectDatabase(context.paths, context.paths.projection);
+      return action({ ...context, projection });
+    },
+    io,
+  );
+}
+
+/** For an authorized history reader. Never repair a later submission during a lookup. */
+export async function confirmedCancellationLog(
+  sqlite: SqliteModule,
+  input: CancellationStoreOptions,
+): Promise<CancellationSnapshot> {
+  return value(
+    await withLogLease(sqlite, input, async ({ options, paths, queue, writer }) => {
+      if (queue.identity === null) fail("store_not_initialized");
+      const guard = guardMigrationFiles(paths, await observeDatabase(paths, paths.queue));
+      await guard();
+      return withDatabase(
+        sqlite,
+        paths,
+        queue,
+        true,
+        async (db, check) => {
+          const boundary = readHistoryBoundary(db, options);
+          const log = value(await writer.inspectPrefix(boundary.anchor.end));
+          if (!log) fail("store_set_diverged");
+          await guard();
+          await check();
+          value(await writer.checkScope());
+          const latest = readHistoryBoundary(db, options);
+          if (JSON.stringify(boundary) !== JSON.stringify(latest)) fail("store_set_diverged");
+          return { boundary, prefix: log.bytes, identity: log.identity };
+        },
+        guard,
+      );
+    }),
+  );
 }
 
 /** The writer lease covers the whole consistency check, including the final queue transaction. */
@@ -330,6 +390,52 @@ export function withWorkStore<T>(
   io?: EventLogFileIo,
 ): Promise<Result<T, StoreInitializationError>> {
   return withWorkLease(sqlite, input, (context) => session(context, mode, action), io);
+}
+
+/** Keep both failures if a final file check also fails after an unconfirmed control hold. */
+export async function withPublication<T, E extends ControlHoldError | "control_queue_required">(
+  sqlite: SqliteModule,
+  options: WorkStoreOptions,
+  mode: "read" | "write" | "startup",
+  action: (store: WorkSession) => Promise<Result<T, E>>,
+  io?: EventLogFileIo,
+): Promise<Result<T, StoreInitializationError | E>> {
+  let hold: Result<never, E> | undefined;
+  const result = await withWorkStore(
+    sqlite,
+    options,
+    mode,
+    async (store) => {
+      const outcome = await action(store);
+      if (!outcome.ok && outcome.error !== "control_queue_required") hold = outcome;
+      return outcome;
+    },
+    io,
+  );
+  if (result.ok) return result.value;
+  if (!hold) return result;
+  console.warn("workflow_control_hold_final_check_failed", result.error);
+  return hold;
+}
+
+/** Control admission and failure codes stay out of the ordinary Work interface. */
+export async function withControlStore<T>(
+  sqlite: SqliteModule,
+  options: WorkStoreOptions,
+  mode: "read" | "write",
+  action: (store: WorkSession) => Promise<Result<T, ControlHoldError>>,
+  io?: EventLogFileIo,
+): Promise<Result<T, ControlStoreError>> {
+  return withPublication<T, ControlHoldError | "control_queue_required">(
+    sqlite,
+    options,
+    mode,
+    async (store) => {
+      if (store.base.queueFormat !== 3) return err("control_queue_required");
+      return action(store);
+    },
+    io,
+  );
 }
 
 /** Explicit startup only, after ordinary recovery. Reopen the queue before releasing the lease. */

@@ -72,10 +72,12 @@ function validatedCommits(
   return scan.commits;
 }
 
+type ReadMode = "ordinary" | "claims" | "with_cancellations" | "queue";
+
 // A control observation does not advance a Work. Rebuild lagging projections with the same fold.
-function fold(commits: readonly VerifiedEventCommit[], position: number, claimsOnly: boolean) {
+function fold(commits: readonly VerifiedEventCommit[], position: number, mode: ReadMode) {
   const works = new Map<WorkId, StoredWork>();
-  const cancellations = cancellationFold();
+  const cancellations = cancellationFold(mode === "queue" ? "queue" : "interchange");
   let end = 0;
   for (const commit of commits.slice(1)) {
     if (end === position) break;
@@ -89,7 +91,7 @@ function fold(commits: readonly VerifiedEventCommit[], position: number, claimsO
     }
     if (
       commit.events.length !== 1 ||
-      (claimsOnly &&
+      (mode === "claims" &&
         event.type !== "control_request_accepted" &&
         event.type !== "control_request_refused")
     )
@@ -104,7 +106,7 @@ export function readHistory(
   bytes: Uint8Array,
   projectId: ProjectId,
   storeSetId: string,
-  mode: "ordinary" | "claims" | "with_cancellations" = "ordinary",
+  mode: ReadMode = "ordinary",
 ): WorkHistory {
   const commits = validatedCommits(
     bytes,
@@ -118,7 +120,7 @@ export function readHistory(
     storeSetId,
     events,
     commits,
-    ...fold(commits, events.length - 1, mode === "claims"),
+    ...fold(commits, events.length - 1, mode),
   };
 }
 
@@ -130,7 +132,7 @@ export function readQueueHistory(
     bytes,
     base.projectId,
     base.storeSetId,
-    base.queueFormat === 3 ? "claims" : "ordinary",
+    base.queueFormat === 3 ? "queue" : "ordinary",
   );
 }
 
@@ -138,5 +140,5 @@ export function readQueueHistory(
 export function worksAt(history: WorkHistory, position: number): ReadonlyMap<WorkId, StoredWork> {
   return position === history.events.length - 1
     ? history.works
-    : fold(history.commits, position, false).works;
+    : fold(history.commits, position, "queue").works;
 }

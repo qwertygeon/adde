@@ -7,6 +7,7 @@ import {
 } from "../control/verify.js";
 import {
   nextEntityId,
+  ok,
   type IdGenerator,
   type UtcInstant,
   type EventId,
@@ -24,11 +25,16 @@ import {
 import { entity } from "./event-fields.js";
 import { prepareCancellationCommit } from "./event-log.js";
 import type { EventLogFileIo } from "./event-log-file.js";
-import { fail, run, value, type StoreInitializationError } from "./store-files.js";
+import { fail, run, value } from "./store-files.js";
 import { one, withinTransaction } from "./store-schema.js";
 import { readQueueHistory } from "./work-history.js";
 import { insertIntent, prepareClaimIntent, queueWrite, requireQueue } from "./work-intent.js";
-import { withWorkStore, type WorkSession, type WorkStoreOptions } from "./work-store-session.js";
+import {
+  withControlStore,
+  type ControlStoreError,
+  type WorkSession,
+  type WorkStoreOptions,
+} from "./work-store-session.js";
 
 export interface ClaimSettings {
   readonly ids: IdGenerator;
@@ -51,7 +57,7 @@ interface Unclaimed {
   readonly reason: VerificationFailure | "unsupported_operation" | "unsupported_target";
 }
 type ClaimResult = ControlReceipt | Unclaimed;
-type Stored<T> = Promise<Result<T, StoreInitializationError>>;
+type Stored<T> = Promise<Result<T, ControlStoreError>>;
 
 function receipt(event: CancellationAccepted | ReplayRefused): ControlReceipt {
   const eventId = entity("event", event.id);
@@ -69,7 +75,6 @@ function prepare(
   bytes: Uint8Array,
 ) {
   const { queue, base, history, prefix } = store;
-  if (base.queueFormat !== 3) fail("control_queue_required");
   return queueWrite(queue, base, null, () => {
     requireUnusedSubmission(queue, submissionId);
     // Read the clock after acquiring the write transaction, including any lock wait.
@@ -155,7 +160,7 @@ function prepare(
 }
 
 /** Only for a newly claimed daemon submission. No prior verification or caller-supplied event is trusted. */
-export function claimCancellation(
+export async function claimCancellation(
   sqlite: SqliteModule,
   options: WorkStoreOptions,
   settings: ClaimSettings,
@@ -163,36 +168,36 @@ export function claimCancellation(
   bytes: Uint8Array,
   io?: EventLogFileIo,
 ): Stored<ClaimResult> {
-  return run<ClaimResult>(async () => {
+  const result = await run<Result<ClaimResult, ControlStoreError>>(async () => {
     if (!validSubmissionId(submissionId)) fail("invalid_submission");
     if (!types.isUint8Array(bytes) || types.isSharedArrayBuffer(bytes.buffer))
-      return { kind: "unclaimed", reason: "invalid_input" };
+      return ok({ kind: "unclaimed", reason: "invalid_input" });
     if (bytes.byteLength > MAX_CONTROL_REQUEST_BYTES)
-      return { kind: "unclaimed", reason: "too_large" };
+      return ok({ kind: "unclaimed", reason: "too_large" });
     const input = Buffer.from(bytes);
     try {
       const policy = { ...settings };
       const scope = { ...options, writeLimits: { ...options.writeLimits } };
-      return value(
-        await withWorkStore<ClaimResult>(
-          sqlite,
-          scope,
-          "write",
-          async (store) => {
-            await store.check();
-            const result = prepare(store, policy, submissionId, input);
-            if (result.kind === "unclaimed") return result;
-            const done = await store.publish(result.intent, result.next);
-            if (done.kind !== "completed") fail("store_set_diverged");
-            return result.receipt;
-          },
-          io,
-        ),
+      return await withControlStore<ClaimResult>(
+        sqlite,
+        scope,
+        "write",
+        async (store) => {
+          await store.check();
+          const result = prepare(store, policy, submissionId, input);
+          if (result.kind === "unclaimed") return ok(result);
+          const done = await store.publish(result.intent, result.next);
+          if (!done.ok) return done;
+          if (done.value.kind !== "completed") fail("store_set_diverged");
+          return ok(result.receipt);
+        },
+        io,
       );
     } finally {
       input.fill(0);
     }
   }, "invalid_work_state");
+  return result.ok ? result.value : result;
 }
 
 /** Internal read for a daemon-owned file after startup. Never route a request by a caller-supplied ID. */
@@ -201,27 +206,36 @@ export function findControlSubmission(
   options: WorkStoreOptions,
   submissionId: string,
 ): Stored<ControlReceipt | null> {
-  return withWorkStore(sqlite, options, "read", async (store) => {
-    const { queue, base, history } = store;
-    if (base.queueFormat !== 3) fail("control_queue_required");
-    if (!validSubmissionId(submissionId)) fail("invalid_submission");
-    await store.check();
-    return withinTransaction(queue, "BEGIN", () => {
-      requireQueue(queue, base, null);
-      const row = one(
-        queue,
-        "SELECT event_id,kind FROM main.control_submissions WHERE submission_id=?",
-        submissionId,
-      );
-      if (!row) return null;
-      const id = entity("event", row["event_id"]);
-      if (!id) fail("store_set_diverged");
-      const event =
-        row["kind"] === "original"
-          ? history.cancellations.accepted.get(id)?.event
-          : history.cancellations.refused.get(id);
-      if (!event) fail("store_set_diverged");
-      return receipt(event);
-    });
+  return withControlStore(sqlite, options, "read", async (store) => {
+    const event = await readSubmissionEvent(store, submissionId);
+    return ok(event && receipt(event));
+  });
+}
+
+/** Read only the event bound to this specific daemon-owned submission. */
+export async function readSubmissionEvent(
+  store: WorkSession,
+  submissionId: string,
+  waitingOnly = false,
+) {
+  const { queue, base, history } = store;
+  if (!validSubmissionId(submissionId)) fail("invalid_submission");
+  await store.check();
+  return withinTransaction(queue, "BEGIN", () => {
+    requireQueue(queue, base, null);
+    const row = one(
+      queue,
+      "SELECT event_id,kind,delivery FROM main.control_submissions WHERE submission_id=?",
+      submissionId,
+    );
+    if (!row || (waitingOnly && row["delivery"] !== "waiting")) return null;
+    const id = entity("event", row["event_id"]);
+    if (!id) fail("store_set_diverged");
+    const event =
+      row["kind"] === "original"
+        ? history.cancellations.accepted.get(id)?.event
+        : history.cancellations.refused.get(id);
+    if (!event) fail("store_set_diverged");
+    return event;
   });
 }

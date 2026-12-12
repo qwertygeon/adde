@@ -1,3 +1,4 @@
+import { constants as bufferConstants } from "node:buffer";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -14,7 +15,7 @@ import { one, verifyWriteSettings, withinTransaction } from "./store-schema.js";
 import { queueSnapshot, workQueueVersion } from "./work-queue.js";
 import { readQueueHistory, type WorkHistory } from "./work-history.js";
 import {
-  bindPendingClaim,
+  bindControlIntent,
   writeControlDigest,
   insertClaim,
   pendingClaim,
@@ -37,14 +38,17 @@ interface StoreIdentity {
   readonly storeSetId: string;
 }
 
-export interface WorkBoundary extends StoreIdentity {
+export interface HistoryBoundary extends StoreIdentity {
   // Omitted on version 2 so that existing intents keep their exact serialized preconditions.
   readonly queueFormat?: 3;
-  readonly controlSha256?: string;
   readonly anchor: EventLogAnchor;
-  readonly receiptSha256: string | null;
   readonly position: number;
   readonly eventId: string;
+}
+
+export interface WorkBoundary extends HistoryBoundary {
+  readonly receiptSha256: string | null;
+  readonly controlSha256?: string;
 }
 
 export interface WorkVersion {
@@ -63,6 +67,7 @@ export interface WorkIntent {
   readonly mutations: string;
   readonly receipt: SubmissionReceipt | null;
   readonly claim?: PendingClaim;
+  readonly settlement?: string;
 }
 
 function hash(data: Uint8Array | string): string {
@@ -80,14 +85,33 @@ export function readBoundary(
   requested: StoreIdentity,
   access: "work" | "migration" = "work",
 ): WorkBoundary {
-  return queueSnapshot(db, () => readSnapshotBoundary(db, requested, access));
+  return queueSnapshot(db, () => {
+    const boundary = readSnapshotBoundary(db, requested, access);
+    const controlSha256 = boundary.queueFormat === 3 ? verifiedControlDigest(db) : null;
+    const receiptSha256 = receiptDigest(db);
+    if (
+      receiptSha256 !==
+      one(db, "SELECT receipt_sha256 FROM main.queue_meta WHERE singleton=1")?.["receipt_sha256"]
+    )
+      fail("store_set_diverged");
+    return { ...boundary, receiptSha256, ...(controlSha256 !== null && { controlSha256 }) };
+  });
+}
+
+/** The confirmed cursor is independent of later intents and transient delivery evidence. */
+export function readHistoryBoundary(db: DatabaseSync, requested: StoreIdentity): HistoryBoundary {
+  return queueSnapshot(db, () => {
+    const boundary = readSnapshotBoundary(db, requested, "work");
+    if (boundary.queueFormat !== 3) fail("startup_required");
+    return boundary;
+  });
 }
 
 function readSnapshotBoundary(
   db: DatabaseSync,
   requested: StoreIdentity,
   access: "work" | "migration",
-): WorkBoundary {
+): HistoryBoundary {
   const version = workQueueVersion(db, requested, access);
   if (version < 2) fail("startup_required");
   if (
@@ -105,7 +129,7 @@ function readSnapshotBoundary(
     db,
     `SELECT project_id, store_set_id, last_applied_event_id AS event,
     last_applied_commit_id AS id, last_applied_event_position AS position, last_append_end AS end,
-    last_append_sha256 AS sha, last_append_identity AS identity, receipt_sha256 FROM main.queue_meta WHERE singleton = 1
+    last_append_sha256 AS sha, last_append_identity AS identity FROM main.queue_meta WHERE singleton = 1
     AND disabled_at IS NULL AND disabled_reason IS NULL AND restore_detected_at IS NULL`,
   );
   if (
@@ -136,24 +160,19 @@ function readSnapshotBoundary(
     !identity
   )
     fail("store_set_diverged");
-  const controlSha256 = version === 3 ? verifiedControlDigest(db) : null;
-  const receiptSha256 = receiptDigest(db);
-  if (receiptSha256 !== row["receipt_sha256"]) fail("store_set_diverged");
   const commitId = parseEntityId("commit", id);
   if (!commitId.ok || !parseEntityId("event", event).ok) fail("store_set_diverged");
   return {
     projectId: requested.projectId,
     storeSetId: requested.storeSetId,
     ...(version === 3 && { queueFormat: version }),
-    ...(controlSha256 !== null && { controlSha256 }),
     eventId: event,
-    receiptSha256,
     position: Number(position),
     anchor: { lastCommitId: commitId.value, end: Number(end), sha256, identity },
   };
 }
 
-export function verifyBoundary(base: WorkBoundary, history: WorkHistory): void {
+export function verifyBoundary(base: HistoryBoundary, history: WorkHistory): void {
   const last = history.events.at(-1);
   if (
     !last ||
@@ -209,6 +228,53 @@ export function prepareClaimIntent(
     preconditions,
     receipt: null,
     claim,
+  };
+}
+
+/** A settlement advances the log but never changes the submission or consumes another nonce. */
+export function prepareSettlementIntent(
+  base: WorkBoundary,
+  before: WorkHistory,
+  history: WorkHistory,
+  bytes: Uint8Array,
+): WorkIntent {
+  const change = history.commits.at(-1);
+  const event = change?.events[0];
+  if (
+    base.queueFormat !== 3 ||
+    !change ||
+    change.start !== base.anchor.end ||
+    change.end - change.start !== bytes.length ||
+    change.events.length !== 1 ||
+    !event ||
+    (event.type !== "work_canceled" && event.type !== "control_request_completed")
+  )
+    fail("invalid_work_state");
+  const settlement = event.causationId;
+  const accepted = before.cancellations.accepted.get(settlement);
+  if (!accepted || accepted.completion) fail("invalid_work_state");
+  const workId = accepted.event.payload.target;
+  const prior = versionOf(before, workId);
+  if (!prior) fail("invalid_work_state");
+  const mutations = json({ settlement });
+  const preconditions = json({
+    base,
+    workId,
+    prior,
+    preparedSha256: hash(bytes),
+    mutationSha256: hash(mutations),
+  });
+  return {
+    base,
+    commitId: change.id,
+    eventId: event.id,
+    createdAt: event.occurredAt,
+    bytes,
+    events: json(change.events),
+    mutations,
+    preconditions,
+    receipt: null,
+    settlement,
   };
 }
 
@@ -304,6 +370,15 @@ export function requireQueue(
   }
   if (intent.claim) requireClaimSlot(db, intent.claim);
   if (
+    intent.settlement &&
+    !db
+      .prepare(
+        "SELECT 1 FROM main.control_submissions WHERE event_id=? AND kind='original' AND delivery='waiting'",
+      )
+      .get(intent.settlement)
+  )
+    fail("store_set_diverged");
+  if (
     intent.receipt &&
     matchSubmission(db, base.projectId, submissionOf(intent.receipt)).kind !== "new"
   ) {
@@ -311,12 +386,24 @@ export function requireQueue(
   }
 }
 
+interface LogBudgets {
+  readonly maxSegmentBytes: number;
+  readonly maxReadSegmentBytes?: number;
+}
+
+// With an explicit read budget the named log and the queued intent are two bounded
+// inputs. The latter may be entirely absent from the log. Keep legacy combined limits.
+export function intentReadLimit(options: LogBudgets, prefixLength: number): number {
+  const limit = options.maxReadSegmentBytes ?? options.maxSegmentBytes - prefixLength;
+  return Math.min(limit, bufferConstants.MAX_LENGTH - prefixLength);
+}
+
 export function pendingWork(
   db: DatabaseSync,
   base: WorkBoundary,
   prefix: Buffer,
   before: WorkHistory,
-  maxSegmentBytes: number,
+  options: LogBudgets,
 ): { intent: WorkIntent; history: WorkHistory } | null {
   // Limit the decoded receipt (including JSON escaping) independently of the event byte budget.
   const row = one(
@@ -325,7 +412,7 @@ export function pendingWork(
     CASE WHEN length(prepared_log) <= ? THEN prepared_log END AS bytes,
     CASE WHEN length(CAST(mutations_json AS BLOB)) <= 524288 THEN mutations_json END AS mutation
     FROM main.commit_intents LIMIT 2`,
-    maxSegmentBytes - prefix.length,
+    intentReadLimit(options, prefix.length),
   );
   if (!row) return null;
   const failure = row["log_failure"];
@@ -339,15 +426,17 @@ export function pendingWork(
   const intent =
     "claim" in raw
       ? prepareClaimIntent(base, history, bytes, raw.claim)
-      : "receipt" in raw
-        ? prepareWorkIntent(
-            base,
-            before,
-            history,
-            bytes,
-            raw.receipt === null ? null : parseReceipt(raw.receipt),
-          )
-        : fail("invalid_work_state");
+      : "settlement" in raw
+        ? prepareSettlementIntent(base, before, history, bytes)
+        : "receipt" in raw
+          ? prepareWorkIntent(
+              base,
+              before,
+              history,
+              bytes,
+              raw.receipt === null ? null : parseReceipt(raw.receipt),
+            )
+          : fail("invalid_work_state");
   requireQueue(db, base, intent);
   return { intent, history };
 }
@@ -356,7 +445,7 @@ export function pendingWork(
 export function permitsControlAppend(
   db: DatabaseSync,
   path: string,
-  scope: StoreIdentity & { readonly maxSegmentBytes: number },
+  scope: StoreIdentity & LogBudgets,
   anchor: EventLogAnchor,
   prefix: Buffer,
   bytes: Buffer,
@@ -369,7 +458,7 @@ export function permitsControlAppend(
       const before = readQueueHistory(prefix, base);
       verifyBoundary(base, before);
       verifiedControlDigest(db, before);
-      const pending = pendingWork(db, base, prefix, before, scope.maxSegmentBytes);
+      const pending = pendingWork(db, base, prefix, before, scope);
       return pending !== null && bytes.equals(pending.intent.bytes);
     });
     return valid && activeQueueMatches(db, path);
@@ -419,7 +508,7 @@ export function insertIntent(db: DatabaseSync, intent: WorkIntent): void {
     intent.mutations,
     intent.bytes,
   );
-  if (intent.claim) bindPendingClaim(db, intent.base.controlSha256 ?? null);
+  if (intent.claim || intent.settlement) bindControlIntent(db, intent.base.controlSha256 ?? null);
   requireQueue(db, intent.base, intent);
 }
 
@@ -435,7 +524,7 @@ export function holdWorkIntent(
       )
       .run(failure, intent.commitId);
     if (result.changes !== 1) fail("store_set_diverged");
-    if (intent.claim) bindPendingClaim(db, intent.base.controlSha256 ?? null);
+    if (intent.claim || intent.settlement) bindControlIntent(db, intent.base.controlSha256 ?? null);
   });
 }
 
@@ -477,7 +566,8 @@ export function resolveWorkIntent(
           intent.base.anchor.end,
         );
       if (updated.changes !== 1) fail("store_set_diverged");
-    } else if (intent.claim) {
+    }
+    if (intent.settlement || (!applied && intent.claim)) {
       writeControlDigest(db, intent.base.controlSha256 ?? null);
     }
     if (

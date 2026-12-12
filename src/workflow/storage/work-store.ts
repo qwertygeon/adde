@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import {
   isEngineCommit,
+  ok,
   type CommitId,
   type DomainCommit,
   type Result,
@@ -33,7 +34,13 @@ import {
   type SubmissionReceipt,
   type WorkSubmission,
 } from "./work-receipts.js";
-import { withWorkStore, type WorkSession, type WorkStoreOptions } from "./work-store-session.js";
+import {
+  withPublication,
+  withWorkStore,
+  type ControlHoldError,
+  type WorkSession,
+  type WorkStoreOptions,
+} from "./work-store-session.js";
 
 export type { WorkStoreOptions } from "./work-store-session.js";
 export type { WorkSubmission, SubmissionReceipt, SubmissionMatch } from "./work-receipts.js";
@@ -89,8 +96,13 @@ export function recoverWorkStore(
   sqlite: SqliteModule,
   options: WorkStoreOptions,
   io?: EventLogFileIo,
-): StoreResult<WorkStoreSnapshot & { readonly kind: "ready" | "completed" | "discarded" }> {
-  return withWorkStore(
+): Promise<
+  Result<
+    WorkStoreSnapshot & { readonly kind: "ready" | "completed" | "discarded" },
+    StoreInitializationError | ControlHoldError
+  >
+> {
+  return withPublication(
     sqlite,
     options,
     "startup",
@@ -99,9 +111,10 @@ export function recoverWorkStore(
         store.pending?.intent ?? null,
         store.pending?.history ?? store.history,
       );
+      if (!result.ok) return result;
       const base = readBoundary(store.queue, store.options);
-      if (!isDeepStrictEqual(base.anchor, result.anchor)) fail("store_set_diverged");
-      return snapshot(result.history, base, { kind: result.kind });
+      if (!isDeepStrictEqual(base.anchor, result.value.anchor)) fail("store_set_diverged");
+      return ok(snapshot(result.value.history, base, { kind: result.value.kind }));
     },
     io,
   );
@@ -293,7 +306,8 @@ export function commitWork(
           const intent = prepareWorkIntent(base, history, next, bytes, receipt);
           await store.check();
           persistWorkIntent(store.queue, intent);
-          await store.publish(intent, next);
+          const published = await store.publish(intent, next);
+          if (!published.ok || published.value.kind !== "completed") fail("invalid_work_state");
           return { kind: "committed", workId, commitId: id, receipt };
         },
         io,
